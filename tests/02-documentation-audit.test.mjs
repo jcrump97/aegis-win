@@ -213,3 +213,20 @@ test('Documentation Audit: SECURITY_MODEL §10 names the file that holds each st
     for (const name of tests) assert.match(src, new RegExp(`fn ${name}\\(`), `${file}.rs holds ${name}`);
   }
 });
+
+test('Documentation Audit: the vault fixtures say how they were made and how they were checked', () => {
+  // Issues #126 and #127: someone regenerating or auditing a fixture follows these comments.
+  const src = fs.readFileSync('crates/aegis-core/src/vault.rs', 'utf8');
+  const ledger = fs.readFileSync('documentation/AUDIT_LEDGER.md', 'utf8');
+  const row113 = ledger.split(/\r?\n/).find((l) => l.startsWith('| 113 |'));
+  assert.ok(row113, 'ledger row 113 records the fixtures');
+  const made = row113.match(/`vault-format-2\.json` \(a vault made by `UnlockedVault::(\w+)`/);
+  assert.ok(made, 'ledger row 113 names the function that wrote vault-format-2.json');
+  const comment = src.match(/fn a_stored_format_2_vault_still_opens\(\) \{\r?\n\s*\/\/ Written by UnlockedVault::(\w+) /);
+  assert.ok(comment, 'the format-2 test says which function wrote its fixture');
+  assert.equal(comment[1], made[1], 'the test comment and ledger row 113 name the same function');
+  const kat = src.match(/fn argon2id_output_matches_the_stored_known_answers\(\) \{\r?\n((?:\s*\/\/.*\r?\n)+)/);
+  assert.ok(kat, 'the Argon2id known-answer test opens with a comment');
+  assert.match(kat[1].replace(/\s*\/\/\s*/g, ' '), /confirmed against the reference C implementation \(phc-winner-argon2 \d{8}/, 'the comment names the independent implementation and version that confirmed the keys');
+  assert.match(src, /\S\r?\n$/, 'vault.rs ends with one newline, not a blank line');
+});

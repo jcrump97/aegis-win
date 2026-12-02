@@ -702,8 +702,10 @@ mod tests {
 
     #[test]
     fn argon2id_output_matches_the_stored_known_answers() {
-        // Keys derived with argon2 0.5.3. If a dependency bump changes one of them, every existing
-        // vault stops opening: do not update the file, find out why the output changed.
+        // Keys derived with argon2 0.5.3, and confirmed against the reference C implementation
+        // (phc-winner-argon2 20190702, `argon2id_hash_raw`, version 0x13, 32-byte output) on 2026-12-02.
+        // If a dependency bump changes one of them, every existing vault stops opening: do not update
+        // the file, find out why the output changed.
         #[derive(Deserialize)]
         struct Case {
             secret: String,
@@ -724,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_stored_format_2_vault_still_opens() {
-        // Written by UnlockedVault::create with the real parameters (argon2 0.5.3, aes-gcm 0.10.3).
+        // Written by UnlockedVault::create_with_params with KdfParams::DEFAULT (argon2 0.5.3, aes-gcm 0.10.3).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.enc");
         fs::copy(fixture("vault-format-2.json"), &path).unwrap();
@@ -873,4 +875,3 @@ mod tests {
         assert_eq!(g.consecutive_failures(), 0);
     }
 }
-
