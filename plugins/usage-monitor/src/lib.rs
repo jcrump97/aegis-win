@@ -295,16 +295,51 @@ fn supervise(stop: &AtomicBool, first: Duration, mut body: impl FnMut(), mut res
 }
 
 /// Opens sysinfo's view of the machine. Since sysinfo 0.40 this can fail
-/// (an unsupported OS or an I/O error); each caller decides what that means.
+/// (an unsupported OS or an I/O error); the error is the bare reason, and
+/// [`SystemReads::system`] words it for the owner.
 fn open_system() -> Result<System, String> {
-    System::new().map_err(|e| format!("Could not read system usage: {e}"))
+    System::new().map_err(|e| e.to_string())
+}
+
+/// The one wording for a system read that failed, whether the view would not
+/// open or the task reading it panicked (issue #124).
+fn could_not_read(reason: impl std::fmt::Display) -> String {
+    format!("Could not read system usage: {reason}")
+}
+
+fn read_uptime() -> Option<u64> {
+    System::uptime().ok()
+}
+
+fn read_boot_time() -> Option<u64> {
+    System::boot_time().ok()
+}
+
+/// The sysinfo reads that can fail since sysinfo 0.40. The plugin holds one
+/// set and passes it to every caller, so a test can make a read fail; outside
+/// tests it is always [`SystemReads::REAL`]. On Windows the real reads do not
+/// fail, so without this the failure branches could not be tested (issue #123).
+#[derive(Clone, Copy)]
+struct SystemReads {
+    open: fn() -> Result<System, String>,
+    uptime: fn() -> Option<u64>,
+    boot_time: fn() -> Option<u64>,
+}
+
+impl SystemReads {
+    const REAL: Self = Self { open: open_system, uptime: read_uptime, boot_time: read_boot_time };
+
+    /// Opens the system view, with a failure worded by [`could_not_read`].
+    fn system(self) -> Result<System, String> {
+        (self.open)().map_err(could_not_read)
+    }
 }
 
 /// The sampler's loop: every `SAMPLE_EVERY`, records usage, checks the
 /// monitors and writes what they queued, until `stop` is set. If the system
 /// can't be read it panics, so `supervise` reports it and retries later.
-fn sample(stop: &AtomicBool, telemetry: &Mutex<Telemetry>) {
-    let mut sys = open_system().unwrap_or_else(|e| panic!("{e}"));
+fn sample(stop: &AtomicBool, telemetry: &Mutex<Telemetry>, reads: SystemReads) {
+    let mut sys = reads.system().unwrap_or_else(|e| panic!("{e}"));
     refresh(&mut sys);
     let mut events: Vec<rules::ObservedEvent> = Vec::new();
     let mut last_poll: Option<Instant> = None;
@@ -371,9 +406,8 @@ fn write_history(history: &HistoryHandle, records: Vec<Value>) {
 /// How far back the gap before a resume is looked for.
 const RESUME_NOTICE_DAYS: i64 = 14;
 
-fn session_start(launch: Launch) -> Value {
-    let boot = System::boot_time()
-        .ok()
+fn session_start(launch: Launch, reads: SystemReads) -> Value {
+    let boot = (reads.boot_time)()
         .and_then(|s| DateTime::<Utc>::from_timestamp(i64::try_from(s).unwrap_or(0), 0))
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     json!({ "kind": "session_start", "launch": launch.as_str(), "bootTime": boot, "version": env!("CARGO_PKG_VERSION") })
@@ -453,9 +487,9 @@ fn poll_events(needs: &[(rules::Channel, Vec<u32>)]) -> Vec<rules::ObservedEvent
 
 /// Running process names, for the one lookup the owner agrees to in the
 /// chat: the apps the owner named plus the busiest, without Windows' own.
-fn running_app_names(mention_text: &str) -> Vec<String> {
+fn running_app_names(mention_text: &str, reads: SystemReads) -> Vec<String> {
     let windows_dir = os::system32().parent().map(|d| d.to_string_lossy().to_lowercase() + "\\").unwrap_or_default();
-    let Ok(mut sys) = open_system() else { return Vec::new() };
+    let Ok(mut sys) = reads.system() else { return Vec::new() };
     let kind = ProcessRefreshKind::nothing().with_cpu().with_memory().with_exe(UpdateKind::OnlyIfNotSet);
     sys.refresh_cpu_usage();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
@@ -521,6 +555,8 @@ pub struct UsageMonitorPlugin {
     chat_generation: AtomicU64,
     /// How the chat's current AI request is coming along.
     chat_progress: LlmProgress,
+    /// The sysinfo reads that can fail; only tests swap them.
+    reads: SystemReads,
 }
 
 impl Default for UsageMonitorPlugin {
@@ -533,6 +569,7 @@ impl Default for UsageMonitorPlugin {
             chat: Mutex::new(None),
             chat_generation: AtomicU64::new(0),
             chat_progress: LlmProgress::default(),
+            reads: SystemReads::REAL,
         }
     }
 }
@@ -561,13 +598,14 @@ impl UsageMonitorPlugin {
             }
         };
         if let Some((history, launch)) = opened {
-            write_history(&history, vec![session_start(launch)]);
+            write_history(&history, vec![session_start(launch, self.reads)]);
         }
+        let reads = self.reads;
         let thread = std::thread::Builder::new()
             .name("usage-monitor-sampler".into())
             .spawn(move || {
                 let restarts = Arc::clone(&telemetry);
-                supervise(&flag, FIRST_RESTART_AFTER, || sample(&flag, &telemetry), |since, error| {
+                supervise(&flag, FIRST_RESTART_AFTER, || sample(&flag, &telemetry, reads), |since, error| {
                     let mut t = lock(&restarts);
                     if t.history.is_some() {
                         t.outbox.push(json!({ "kind": "sampler_restarted", "since": since, "error": error }));
@@ -785,7 +823,10 @@ impl UsageMonitorPlugin {
         let apps = match awaiting {
             chat::Awaiting::Done => return Err(AegisError::invalid("This conversation is finished. Start a new one.")),
             chat::Awaiting::AppsConsent => match share.or(propose_now.then_some(false)) {
-                Some(true) => Some(tokio::task::spawn_blocking(move || running_app_names(&mention_text)).await.unwrap_or_default()),
+                Some(true) => {
+                    let reads = self.reads;
+                    Some(tokio::task::spawn_blocking(move || running_app_names(&mention_text, reads)).await.unwrap_or_default())
+                }
                 Some(false) => None,
                 None => return Err(AegisError::invalid("Say whether the AI may see running app names (shareRunningApps).")),
             },
@@ -922,8 +963,9 @@ impl UsageMonitorPlugin {
         };
         let enabled = |c: &str| components.iter().any(|x| x == c);
 
-        let (system, mut current) = tokio::task::spawn_blocking(|| {
-            let mut sys = open_system()?;
+        let reads = self.reads;
+        let (system, mut current) = tokio::task::spawn_blocking(move || {
+            let mut sys = reads.system()?;
             refresh(&mut sys);
             std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(500)));
             refresh(&mut sys);
@@ -932,12 +974,12 @@ impl UsageMonitorPlugin {
                 "logicalCpus": sys.cpus().len(),
                 "memoryUsedMb": sys.used_memory() / (1024 * 1024),
                 "memoryTotalMb": sys.total_memory() / (1024 * 1024),
-                "uptimeHours": System::uptime().ok().map(|s| round1(s as f64 / 3600.0)),
+                "uptimeHours": (reads.uptime)().map(|s| round1(s as f64 / 3600.0)),
             });
             Ok::<_, String>((system, samples(&sys)))
         })
         .await
-        .map_err(|e| AegisError::failed(e.to_string()))?
+        .map_err(|e| AegisError::failed(could_not_read(e)))?
         .map_err(AegisError::failed)?;
 
         current.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
@@ -1106,8 +1148,9 @@ impl Plugin for UsageMonitorPlugin {
         let recent: Vec<RecordedTick> = lock(&self.telemetry).recent.iter().cloned().collect();
         // Ticks name busy processes only with Resource spikes on (RecordedTick::keep).
         let recording = self.is_sampling() && ctx.component_enabled(COMPONENT_SPIKES);
-        let now = tokio::task::spawn_blocking(|| {
-            let mut sys = open_system()?;
+        let reads = self.reads;
+        let now = tokio::task::spawn_blocking(move || {
+            let mut sys = reads.system()?;
             sys.refresh_memory();
             sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_memory());
             let mut top = samples(&sys);
@@ -1119,7 +1162,7 @@ impl Plugin for UsageMonitorPlugin {
         let memory = match now {
             Ok(Ok(now)) => checks::memory_pressure(&now, &recent, ctx.now),
             Ok(Err(e)) => aegis_core::diagnose::CheckResult::failed("memory_pressure", e),
-            Err(e) => aegis_core::diagnose::CheckResult::failed("memory_pressure", format!("Could not read memory use: {e}")),
+            Err(e) => aegis_core::diagnose::CheckResult::failed("memory_pressure", could_not_read(e)),
         };
         vec![memory, checks::sustained_cpu(&recent, recording)]
     }
@@ -1273,7 +1316,7 @@ mod tests {
     #[test]
     fn system_reads_succeed_and_session_start_has_boot_time() {
         assert!(open_system().is_ok());
-        let record = session_start(Launch::Manual);
+        let record = session_start(Launch::Manual, SystemReads::REAL);
         let boot = record["bootTime"].as_str().expect("bootTime is a timestamp");
         assert!(DateTime::parse_from_rfc3339(boot).unwrap() < Utc::now());
     }
@@ -1453,5 +1496,102 @@ mod supervisor_tests {
         let mut after_stop = 0;
         supervise(&stop, Duration::from_secs(30), || panic!("broke while stopping"), |_, _| after_stop += 1);
         assert_eq!(after_stop, 0, "a stopped sampler is not restarted, and its wait is cut short");
+    }
+}
+
+/// The sysinfo 0.40 failure branches (issue #123). On Windows the real reads
+/// do not fail, so each test swaps in reads that do.
+#[cfg(test)]
+mod system_read_failure_tests {
+    use super::*;
+
+    const REFUSED: &str = "Could not read system usage: the test made this read fail";
+
+    // The fake gives only the bare reason, as `open_system` does, so the
+    // tests below check the plugin's own wording, not the fake's.
+    fn open_refused() -> Result<System, String> {
+        Err("the test made this read fail".to_owned())
+    }
+
+    fn open_panics() -> Result<System, String> {
+        panic!("the test made this read panic")
+    }
+
+    fn no_reading() -> Option<u64> {
+        None
+    }
+
+    const FAILING: SystemReads = SystemReads { open: open_refused, uptime: no_reading, boot_time: no_reading };
+
+    fn plugin_with(reads: SystemReads) -> UsageMonitorPlugin {
+        UsageMonitorPlugin { reads, ..UsageMonitorPlugin::default() }
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_fails_with_the_reason_when_the_system_view_will_not_open() {
+        let err = plugin_with(FAILING).call("capture_diagnostic_snapshot", json!({}), ToolContext::default()).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ExecutionFailed);
+        assert_eq!(err.message, REFUSED);
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_words_a_panicking_read_like_one_that_will_not_open() {
+        let reads = SystemReads { open: open_panics, ..FAILING };
+        let err = plugin_with(reads).call("capture_diagnostic_snapshot", json!({}), ToolContext::default()).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ExecutionFailed);
+        assert!(err.message.starts_with("Could not read system usage: ") && err.message.contains("the test made this read panic"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_reports_no_uptime_when_uptime_cannot_be_read() {
+        let reads = SystemReads { uptime: no_reading, ..SystemReads::REAL };
+        let snap = plugin_with(reads).call("capture_diagnostic_snapshot", json!({}), ToolContext::default()).await.unwrap();
+        assert!(snap["system"].is_object(), "{snap}");
+        assert!(snap["system"]["uptimeHours"].is_null(), "{}", snap["system"]);
+    }
+
+    #[test]
+    fn the_session_record_has_no_boot_time_when_it_cannot_be_read() {
+        let record = session_start(Launch::Manual, FAILING);
+        assert_eq!(record["kind"], "session_start");
+        assert!(record.get("bootTime").is_some_and(Value::is_null), "{record}");
+    }
+
+    #[test]
+    fn the_chat_lookup_names_no_apps_when_the_system_view_will_not_open() {
+        assert!(running_app_names("chrome", FAILING).is_empty());
+    }
+
+    fn ctx() -> aegis_core::diagnose::CheckContext {
+        aegis_core::diagnose::CheckContext { lookback_days: 7, enabled_components: vec![], elevated: false, now: Utc::now() }
+    }
+
+    fn memory_failure(results: &[aegis_core::diagnose::CheckResult]) -> String {
+        let memory = results.iter().find(|r| r.check == "memory_pressure").expect("the memory check reports");
+        match &memory.outcome {
+            aegis_core::diagnose::CheckOutcome::Failed(reason) => reason.clone(),
+            other => panic!("the memory check failed, not {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_memory_check_fails_with_one_wording_whichever_way_the_read_fails() {
+        // Issue #124: a view that will not open and a read that panics read the same to the owner.
+        let refused = memory_failure(&plugin_with(FAILING).run_checks(&ctx()).await);
+        assert_eq!(refused, REFUSED);
+        let panicked = memory_failure(&plugin_with(SystemReads { open: open_panics, ..FAILING }).run_checks(&ctx()).await);
+        assert!(panicked.starts_with("Could not read system usage: ") && panicked.contains("the test made this read panic"), "{panicked}");
+    }
+
+    #[test]
+    fn a_sampler_that_cannot_open_the_system_view_is_restarted_with_the_reason() {
+        let stop = AtomicBool::new(false);
+        let telemetry = Mutex::new(Telemetry::default());
+        let mut errors = Vec::new();
+        supervise(&stop, Duration::from_millis(1), || sample(&stop, &telemetry, FAILING), |_, error| {
+            errors.push(error);
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(errors, [REFUSED]);
     }
 }
