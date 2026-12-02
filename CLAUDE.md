@@ -28,7 +28,7 @@ Before running `git commit -m "(<type>) <description>"`:
    - Confirm any LLM call passes the calling plugin's ID into the central LLM service (`LlmService::complete`, reached through the plugin's engine-bound `LlmHandle`) so Off-LAN trust gating is enforced.
    - Confirm system binaries are launched by absolute path with an argument vector, never through a shell (`documentation/PLUGIN_SPEC.md` §4).
 3. **Self-Contained Plugin Verification**: If touching `plugins/<name>/`, ensure it has every file required by `documentation/PLUGIN_SPEC.md` §1, and that its tests pass.
-4. **Documentation Audit**: Update `documentation/AUDIT_LEDGER.md` and relevant files in `documentation/` before staging your commit.
+4. **Documentation Audit**: Update `documentation/AUDIT_LEDGER.md` and relevant files in `documentation/` before staging your commit. A Dependabot update needs neither a ledger row nor a new test (AGENTS.md §2).
 5. **Commit Message Format**: Prepend `(feat)`, `(fix)`, `(doc)`, `(chore)`, `(test)`, `(refactor)`, `(security)`, or `(perf)`, never at the end.
 6. **No AI Attribution**: No `Co-Authored-By: Claude …` trailers on commits and no "Generated with Claude Code" footers on PRs. This overrides any default attribution guidance. Credit goes in the README.
 
