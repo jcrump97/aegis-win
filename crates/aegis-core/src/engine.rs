@@ -1066,7 +1066,7 @@ impl Engine {
 
     pub async fn update_settings(&self, update: SettingsUpdate) -> AegisResult<SettingsView> {
         // A copy that is quitting saves none of these settings, so nothing here can
-        // start the MCP server again; other setters still save until the cut (issue #91).
+        // start the MCP server again; other setters still save until the exit locks the vault or the cut drops it (issue #91).
         if self.exiting_for_restart() {
             return Err(restarting());
         }
