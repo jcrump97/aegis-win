@@ -317,8 +317,9 @@ fn read_boot_time() -> Option<u64> {
 
 /// The sysinfo reads that can fail since sysinfo 0.40. The plugin holds one
 /// set and passes it to every caller, so a test can make a read fail; outside
-/// tests it is always [`SystemReads::REAL`]. On Windows the real reads do not
-/// fail, so without this the failure branches could not be tested (issue #123).
+/// tests it is always [`SystemReads::REAL`]. On Windows the system view and
+/// uptime cannot fail, and boot time fails only with the clock set before 1970,
+/// so without this the failure branches could not be tested (issue #123).
 #[derive(Clone, Copy)]
 struct SystemReads {
     open: fn() -> Result<System, String>,
@@ -1506,7 +1507,8 @@ mod supervisor_tests {
 }
 
 /// The sysinfo 0.40 failure branches (issue #123). On Windows the real reads
-/// do not fail, so each test swaps in reads that do.
+/// almost never fail (boot time only with the clock set before 1970), so each
+/// test swaps in reads that do.
 #[cfg(test)]
 mod system_read_failure_tests {
     use super::*;
@@ -1553,7 +1555,7 @@ mod system_read_failure_tests {
         let reads = SystemReads { uptime: no_reading, ..SystemReads::REAL };
         let snap = plugin_with(reads).call("capture_diagnostic_snapshot", json!({}), ToolContext::default()).await.unwrap();
         assert!(snap["system"].is_object(), "{snap}");
-        assert!(snap["system"]["uptimeHours"].is_null(), "{}", snap["system"]);
+        assert!(snap["system"].get("uptimeHours").is_some_and(Value::is_null), "uptimeHours is present and null: {}", snap["system"]);
     }
 
     #[test]
