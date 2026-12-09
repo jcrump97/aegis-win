@@ -6,7 +6,7 @@ use std::sync::Arc;
 use aegis_core::engine::{Engine, EngineOptions, Origin};
 use aegis_core::llm::{http_client, LlmConfig, LlmHandle};
 use aegis_core::registry::{GatePolicy, Plugin, Registry, ToolContext};
-use aegis_core::testing::{llm_handle, mock_llm_replies};
+use aegis_core::testing::{llm_handle, mock_http, mock_llm_replies};
 use aegis_core::vault::KdfParams;
 use aegis_core::{schema, ErrorCode};
 use aegis_plugin_usage_monitor::chat::UNUSABLE;
@@ -300,5 +300,39 @@ async fn a_step_refused_before_the_ai_turn_is_not_taken() {
         refused(&plugin, "monitor_chat_reply", json!({ "shareRunningApps": true }), refusal).await;
         let (_, sent) = turn(&plugin, "monitor_chat_reply", json!({ "shareRunningApps": false }), &[&questions(&["Which app?"])]).await;
         assert_eq!(payload(&sent[0])["runningApps"], "the owner declined to share running app names", "{case}: the refused yes was kept");
+    }
+}
+
+/// #142: "Propose now" holds until the AI concludes. The app retries a failed
+/// turn with `monitor_chat_reply {}`, which sends nothing new, so the retry
+/// must still ask for a proposal: from the questions, from the question about
+/// app names, and from an earlier failed turn, whether the request itself
+/// failed (`LLM_FAILED`) or the AI's answers were unusable.
+#[tokio::test]
+async fn propose_now_still_holds_when_a_failed_turn_is_retried() {
+    let ask = r#"{"requestRunningApps":{"reason":"To find the game's exact process name."}}"#;
+    let q = questions(&["Which app?"]);
+    let origins: [(&str, Vec<&str>); 3] = [("the questions", vec![q.as_str()]), ("the question about app names", vec![ask]), ("a failed turn", vec!["not json", "still not json"])];
+    let unsupported = r#"{"unsupported":{"reason":"AegisWin cannot watch GPU temperature."}}"#;
+    for (origin, replies) in origins {
+        for failure in ["the request failed", "the answers were unusable"] {
+            let case = format!("Propose now from {origin}, then {failure}");
+            let plugin = UsageMonitorPlugin::default();
+            turn(&plugin, "monitor_chat_start", json!({ "request": "Freezes" }), &replies).await.0.unwrap();
+            if failure == "the request failed" {
+                let (base, server) = mock_http("500 Internal Server Error", json!({ "error": "out of memory" }).to_string()).await;
+                let ctx = ToolContext { llm: Some(llm_handle(&base, "usage-monitor")), enabled_components: vec![COMPONENT_CRASHES.into()], ..Default::default() };
+                let args = schema::validate(&plugin.manifest().tool("monitor_chat_reply").unwrap().input_schema, json!({ "proposeNow": true })).unwrap();
+                assert_eq!(plugin.call("monitor_chat_reply", args, ctx).await.unwrap_err().code, ErrorCode::LlmFailed, "{case}");
+                assert!(server.await.unwrap().contains("No more questions"), "{case}: Propose now tells the AI to conclude");
+            } else {
+                let (out, sent) = turn(&plugin, "monitor_chat_reply", json!({ "proposeNow": true }), &["not json", "still not json"]).await;
+                assert_eq!(out.unwrap()["status"], "failed", "{case}");
+                assert!(sent[0].contains("No more questions"), "{case}: Propose now tells the AI to conclude");
+            }
+            let (out, sent) = turn(&plugin, "monitor_chat_reply", json!({}), &[unsupported]).await;
+            assert!(sent[0].contains("No more questions"), "{case}: the retry no longer asks for a proposal");
+            assert_eq!(out.unwrap()["status"], "unsupported", "{case}");
+        }
     }
 }

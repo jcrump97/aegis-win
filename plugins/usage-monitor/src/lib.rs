@@ -801,6 +801,8 @@ impl UsageMonitorPlugin {
             }
             chat::Awaiting::Turn | chat::Awaiting::Done => {}
         }
+        // Kept, so a retry of this turn (`monitor_chat_reply {}`) still concludes.
+        s.propose_now |= propose_now;
         s.awaiting = chat::Awaiting::Turn;
         Ok(propose_now)
     }
