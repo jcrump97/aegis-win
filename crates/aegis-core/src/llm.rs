@@ -1459,6 +1459,31 @@ long</think>
         assert!(err.message.contains("end of file before message length reached"), "{}", err.message);
     }
 
+    #[tokio::test]
+    async fn every_other_reqwest_error_names_its_cause() {
+        // The other two places that show a reqwest error: a request that
+        // failed for a reason other than connecting (`send_failed`'s last
+        // branch) and a model list whose body broke off. Each names the
+        // cause, not only reqwest's kind of failure.
+        let config = |base: String| LlmConfig { base_url: base, model: "m".into(), ..LlmConfig::default() };
+        let hung_up = crate::testing::mock_hang_up().await;
+        let broken = crate::testing::mock_stream_head(
+            false,
+            "content-type: application/json\r\ncontent-length: 10000\r\nconnection: close\r\n",
+            vec![at(0, "{\"data\":[")],
+        )
+        .await
+        .0;
+        for (base, kind, cause) in [
+            (hung_up, "error sending request", "connection closed before message completed"),
+            (broken, "error decoding response body", "end of file before message length reached"),
+        ] {
+            let err = list_models(&http_client(), &config(base)).await.unwrap_err();
+            assert!(err.message.contains(kind), "{}", err.message);
+            assert!(err.message.contains(cause), "{}", err.message);
+        }
+    }
+
     #[test]
     fn with_causes_joins_the_chain_and_skips_repeats() {
         #[derive(Debug)]

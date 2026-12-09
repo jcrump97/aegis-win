@@ -187,6 +187,18 @@ pub async fn mock_stream_head(ollama: bool, headers: &'static str, pieces: Vec<(
     (base_url, handle)
 }
 
+/// Starts a server that reads one request in full and then closes the
+/// connection without answering, as a server that crashes mid-request does.
+pub async fn mock_hang_up() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_request(&mut sock).await;
+    });
+    base_url
+}
+
 pub fn llm_handle(base_url: &str, plugin_id: &str) -> LlmHandle {
     LlmHandle::new(http_client(), LlmConfig { base_url: base_url.into(), model: "test-model".into(), ..LlmConfig::default() }, plugin_id, false)
 }
