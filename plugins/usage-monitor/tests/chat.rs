@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aegis_core::engine::{Engine, EngineOptions, Origin};
+use aegis_core::llm::{http_client, LlmConfig, LlmHandle};
 use aegis_core::registry::{GatePolicy, Plugin, Registry, ToolContext};
 use aegis_core::testing::{llm_handle, mock_llm_replies};
 use aegis_core::vault::KdfParams;
@@ -255,4 +256,49 @@ async fn the_chat_needs_the_llm_service() {
     let args = json!({ "request": "Freezes" });
     let err = plugin.call("monitor_chat_start", args, ToolContext::default()).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::LlmNotConfigured);
+}
+
+/// Calls a chat tool with LLM settings that `preflight` refuses (`model` at
+/// `base`, never trusted Off-LAN) and checks the refusal's code.
+async fn refused(plugin: &UsageMonitorPlugin, tool: &str, args: Value, (case, base, model, code): (&str, &str, &str, ErrorCode)) {
+    let llm = LlmHandle::new(http_client(), LlmConfig { base_url: base.into(), model: model.into(), ..LlmConfig::default() }, "usage-monitor", false);
+    let ctx = ToolContext { llm: Some(llm), enabled_components: vec![COMPONENT_CRASHES.into()], ..Default::default() };
+    let args = schema::validate(&plugin.manifest().tool(tool).unwrap().input_schema, args).unwrap();
+    let err = plugin.call(tool, args, ctx).await.unwrap_err();
+    assert_eq!(err.code, code, "{case}: {tool}");
+}
+
+/// #142: a step refused because of the LLM settings or a missing Off-LAN grant
+/// is not taken. The app then shows the same step again, so what the owner
+/// sends next (other answers, or a no to sharing app names) is what counts.
+#[tokio::test]
+async fn a_step_refused_before_the_ai_turn_is_not_taken() {
+    let refusals: [(&str, &str, &str, ErrorCode); 3] = [
+        ("no model set", "http://127.0.0.1:11434/v1", "", ErrorCode::LlmNotConfigured),
+        ("an Off-LAN http endpoint", "http://api.example.com/v1", "test-model", ErrorCode::InvalidArguments),
+        ("an Off-LAN endpoint without the owner's grant", "https://api.example.com/v1", "test-model", ErrorCode::OffLanTrustRequired),
+    ];
+    let ask = r#"{"requestRunningApps":{"reason":"To find the game's exact process name."}}"#;
+    for refusal in refusals {
+        let case = refusal.0;
+        // A refused start leaves no conversation behind.
+        let plugin = UsageMonitorPlugin::default();
+        refused(&plugin, "monitor_chat_start", json!({ "request": "Freezes" }), refusal).await;
+        let (err, _) = turn(&plugin, "monitor_chat_reply", json!({}), &[]).await;
+        assert!(err.unwrap_err().message.contains("no monitor conversation"), "{case}: the refused start was kept");
+
+        // Refused answers are not recorded: the next ones are what the AI gets.
+        turn(&plugin, "monitor_chat_start", json!({ "request": "Freezes" }), &[&questions(&["Which game?"])]).await.0.unwrap();
+        refused(&plugin, "monitor_chat_reply", json!({ "answers": ["first"] }), refusal).await;
+        let (out, sent) = turn(&plugin, "monitor_chat_reply", json!({ "answers": ["second"] }), &[&questions(&["How long?"])]).await;
+        assert_eq!(out.unwrap()["round"], 2, "{case}");
+        assert_eq!(payload(&sent[0])["conversation"][0]["answers"], json!(["second"]), "{case}: the refused answers were kept");
+
+        // A refused yes to sharing app names is not taken: a later no sends none.
+        let plugin = UsageMonitorPlugin::default();
+        turn(&plugin, "monitor_chat_start", json!({ "request": "Freezes" }), &[ask]).await.0.unwrap();
+        refused(&plugin, "monitor_chat_reply", json!({ "shareRunningApps": true }), refusal).await;
+        let (_, sent) = turn(&plugin, "monitor_chat_reply", json!({ "shareRunningApps": false }), &[&questions(&["Which app?"])]).await;
+        assert_eq!(payload(&sent[0])["runningApps"], "the owner declined to share running app names", "{case}: the refused yes was kept");
+    }
 }

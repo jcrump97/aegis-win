@@ -150,3 +150,53 @@ test('answers whose AI turn fails are shown once, and Try again does not resend 
   assert.deepEqual(chat.calls.at(-1), { toolId: 'monitor_chat_reply', args: {} }, 'the retry sends no answers (the backend keeps the first ones)');
   assert.deepEqual(chat.chatLines(), expected, 'and adds nothing to the log');
 });
+
+// The backend checks the LLM settings and the Off-LAN grant before it takes a
+// step, so each of these refusals leaves the step to be sent again: the
+// owner's words are taken back out of the log and the same form stays up.
+const preflightRefusals = [
+  { code: 'LLM_NOT_CONFIGURED', message: 'Set an LLM endpoint and model in the LLM tab first.' },
+  { code: 'INVALID_ARGUMENTS', message: 'Off-LAN LLM endpoints must use https:// so diagnostics are not sent in clear text.' },
+  { code: 'OFF_LAN_TRUST_REQUIRED', message: "Plugin 'usage-monitor' needs your permission before it sends diagnostics to api.example.com, which is outside your LAN." },
+];
+const appsAsk = { status: 'requestRunningApps', consent: 'Let the AI see running app names?', reason: 'To find the game.', note: '', sentTo: {}, nextSendGoesTo: { host: '127.0.0.1', offLan: false } };
+
+for (const refusal of preflightRefusals) {
+  test(`a step refused with ${refusal.code} is not kept, and the same step can be sent again`, async () => {
+    const chat = await openChat([
+      { ok: false, error: refusal },
+      { ok: true, value: questions },
+      { ok: false, error: refusal },
+      { ok: true, value: appsAsk },
+      { ok: false, error: refusal },
+      { ok: true, value: questions },
+    ]);
+
+    await chat.ask('watch my game');
+    assert.deepEqual(chat.chatLines(), [], 'the refused request is not in the log');
+    assert.deepEqual(chat.errors(), [refusal.message]);
+    assert.ok(chat.card.querySelector('#chat-request'), 'the start form stays');
+    await chat.ask('watch my game');
+    assert.deepEqual(chat.chatLines(), ['You: watch my game']);
+
+    chat.card.querySelector('#chat-answer-0').value = 'first';
+    chat.button('Send answers').click();
+    await settle();
+    assert.deepEqual(chat.chatLines(), ['You: watch my game'], 'the refused answers are not in the log');
+    assert.ok(chat.card.querySelector('#chat-answer-0'), 'the questions stay so the answers can be sent again');
+    chat.card.querySelector('#chat-answer-0').value = 'second';
+    chat.button('Send answers').click();
+    await settle();
+    assert.deepEqual(chat.calls.at(-1), { toolId: 'monitor_chat_reply', args: { answers: ['second'] } }, 'the answers are sent again');
+    assert.deepEqual(chat.chatLines(), ['You: watch my game', 'AI asked: Which game?', 'You: second']);
+
+    chat.button('Yes, share app names').click();
+    await settle();
+    assert.deepEqual(chat.chatLines().at(-1), 'You: second', 'the refused yes is not in the log');
+    chat.button('No').click();
+    await settle();
+    assert.deepEqual(chat.calls.at(-1), { toolId: 'monitor_chat_reply', args: { shareRunningApps: false } }, 'the owner can still say no');
+    assert.deepEqual(chat.chatLines().at(-1), 'You: Declined to share app names.');
+    assert.deepEqual(chat.errors(), [], 'the error is cleared once a step goes through');
+  });
+}

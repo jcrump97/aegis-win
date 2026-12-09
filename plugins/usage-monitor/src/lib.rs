@@ -1042,13 +1042,17 @@ impl Plugin for UsageMonitorPlugin {
         match tool {
             "configure_watch_window" => self.configure(&args),
             "propose_monitor" => self.propose(&args, &ctx).await,
+            // The LLM settings and the Off-LAN grant are checked before the
+            // owner's step is taken, so a refusal leaves the conversation as it
+            // was and the app can show the same step again (issue #142). After
+            // this, only the AI's turn itself can fail (`LLM_FAILED`).
             "monitor_chat_start" => {
-                ctx.llm()?;
+                ctx.llm()?.preflight()?;
                 self.chat_start(&args)?;
                 self.chat_turn(&ctx, false).await
             }
             "monitor_chat_reply" => {
-                ctx.llm()?;
+                ctx.llm()?.preflight()?;
                 let propose_now = self.chat_reply(&args).await?;
                 self.chat_turn(&ctx, propose_now).await
             }

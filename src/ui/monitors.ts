@@ -313,8 +313,11 @@ export function progressText(p: Json): string | null {
 /**
  * Errors from a chat step that the backend raises during the AI's turn, after
  * it has taken the owner's step: the conversation then waits for that turn.
+ * The LLM settings and the Off-LAN grant are checked before the step is taken,
+ * so those refusals (`LLM_NOT_CONFIGURED`, `OFF_LAN_TRUST_REQUIRED`, an invalid
+ * endpoint) leave the step to be sent again.
  */
-const TURN_ERRORS = new Set(['LLM_FAILED', 'OFF_LAN_TRUST_REQUIRED']);
+const TURN_ERRORS = new Set(['LLM_FAILED']);
 
 function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started: () => void): HTMLElement {
   const log = h('div', { class: 'stack chat-log' });
