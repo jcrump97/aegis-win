@@ -310,8 +310,17 @@ export function progressText(p: Json): string | null {
   }
 }
 
+/**
+ * Errors from a chat step that the backend raises during the AI's turn, after
+ * it has taken the owner's step: the conversation then waits for that turn.
+ */
+const TURN_ERRORS = new Set(['LLM_FAILED', 'OFF_LAN_TRUST_REQUIRED']);
+
 function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started: () => void): HTMLElement {
   const log = h('div', { class: 'stack chat-log' });
+  // The owner's lines for the step being sent. A retry replaces them, so a
+  // failed request never leaves them in the log twice (issue #142).
+  const pending = h('div', { class: 'stack chat-log' });
   const message = h('div');
   const step = h('div', { class: 'stack' });
   const progress = h('p', { class: 'hint', 'aria-live': 'polite' });
@@ -321,11 +330,13 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
     h('h3', {}, 'Describe a monitor to the AI'),
     h('p', { class: 'hint' }, 'Say what you want to watch in your own words. The AI may ask up to three rounds of questions, then proposes a rule. AegisWin checks the rule and describes it; nothing runs until you start it with your PIN.'),
     log,
+    pending,
     message,
     progress,
     step,
   );
-  const say = (who: string, text: string) => log.appendChild(h('div', { class: 'chat-line' }, h('strong', {}, `${who}: `), text));
+  const line = (who: string, text: string) => h('div', { class: 'chat-line' }, h('strong', {}, `${who}: `), text);
+  const say = (who: string, text: string) => log.appendChild(line(who, text));
   const where = (out: Json) => {
     const sent = obj(out.sentTo);
     if (str(sent.host)) log.appendChild(h('p', { class: 'hint' }, `Sent to ${str(sent.model)} at ${destinationText(sent)}.`));
@@ -348,16 +359,35 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
     };
   };
 
-  /** Runs one chat step with every button in the step disabled. */
-  const send = async (toolId: string, args: Json, button: HTMLButtonElement) => {
+  /**
+   * Runs one chat step with every button in the step disabled. `said` is what
+   * the owner said in this step: it is shown while the step runs, kept in the
+   * log once the backend has it, and taken back when the backend refused the
+   * step, so pressing the same button again never shows it twice.
+   */
+  const send = async (toolId: string, args: Json, button: HTMLButtonElement, said: Array<[string, string]> = []) => {
+    replace(pending, ...said.map(([who, text]) => line(who, text)));
     const buttons = Array.from(step.querySelectorAll('button')).filter((b) => b !== button);
     buttons.forEach((b) => (b.disabled = true));
     const stop = watch();
     const r = await deps.run(toolId, args, button);
     stop();
     buttons.forEach((b) => (b.disabled = false));
-    replace(message, r.ok || !r.error ? null : errorBox(r.error));
-    if (r.ok) show(obj(r.value));
+    replace(pending);
+    if (r.ok) {
+      replace(message);
+      said.forEach(([who, text]) => say(who, text));
+      show(obj(r.value));
+    } else if (r.error && TURN_ERRORS.has(r.error.code)) {
+      // The backend took the step and only the AI's turn failed: the
+      // conversation waits for that turn, so the way on is a retry that sends
+      // nothing new (resending the answers would be ignored).
+      replace(message);
+      said.forEach(([who, text]) => say(who, text));
+      failed(r.error.message, '', null);
+    } else {
+      replace(message, r.error ? errorBox(r.error) : null);
+    }
   };
 
   const cancelButton = () => {
@@ -383,11 +413,11 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
         const answer = h('button', { class: 'primary' }, 'Send answers');
         answer.addEventListener('click', () => {
           const answers = inputs.map((i) => i.input.value.trim());
-          qs.forEach((q, n) => {
-            say('AI asked', str(q.text));
-            say('You', answers[n] || '(skipped)');
-          });
-          void send('monitor_chat_reply', { answers }, answer);
+          const said = qs.flatMap((q, n): Array<[string, string]> => [
+            ['AI asked', str(q.text)],
+            ['You', answers[n] || '(skipped)'],
+          ]);
+          void send('monitor_chat_reply', { answers }, answer, said);
         });
         const now = h('button', {}, 'Propose now');
         now.addEventListener('click', () => void send('monitor_chat_reply', { proposeNow: true }, now));
@@ -405,14 +435,8 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
       case 'requestRunningApps': {
         const yes = h('button', { class: 'primary' }, 'Yes, share app names');
         const no = h('button', {}, 'No');
-        yes.addEventListener('click', () => {
-          say('You', 'Shared running app names.');
-          void send('monitor_chat_reply', { shareRunningApps: true }, yes);
-        });
-        no.addEventListener('click', () => {
-          say('You', 'Declined to share app names.');
-          void send('monitor_chat_reply', { shareRunningApps: false }, no);
-        });
+        yes.addEventListener('click', () => void send('monitor_chat_reply', { shareRunningApps: true }, yes, [['You', 'Shared running app names.']]));
+        no.addEventListener('click', () => void send('monitor_chat_reply', { shareRunningApps: false }, no, [['You', 'Declined to share app names.']]));
         replace(step, h('h4', {}, str(out.consent)), aiText('The AI says why (AI-generated, may be wrong)', str(out.reason)), h('p', { class: 'hint' }, str(out.note)), next, h('div', { class: 'row' }, yes, no, cancelButton()));
         return;
       }
@@ -423,20 +447,26 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
       case 'unsupported':
         replace(step, aiText('The AI says monitors cannot do this (AI-generated, may be wrong)', str(out.reason)), h('div', { class: 'row' }, startOver()));
         return;
-      default: {
-        const retry = h('button', { class: 'primary' }, 'Try again');
-        retry.addEventListener('click', () => void send('monitor_chat_reply', {}, retry));
-        const now = h('button', {}, 'Propose now');
-        now.addEventListener('click', () => void send('monitor_chat_reply', { proposeNow: true }, now));
-        replace(step, errorBox({ code: 'FAILED', message: str(out.message) || 'The AI did not answer usefully.' }), str(out.problem) ? h('p', { class: 'hint' }, `Problem: ${str(out.problem)}`) : null, next, h('div', { class: 'row' }, retry, now, cancelButton()));
-      }
+      default:
+        failed(str(out.message) || 'The AI did not answer usefully.', str(out.problem), next);
     }
+  };
+
+  /** The AI's turn failed: try it again, ask for a proposal now, or end the conversation. */
+  const failed = (text: string, problem: string, next: HTMLElement | null) => {
+    const retry = h('button', { class: 'primary' }, 'Try again');
+    retry.addEventListener('click', () => void send('monitor_chat_reply', {}, retry));
+    const now = h('button', {}, 'Propose now');
+    now.addEventListener('click', () => void send('monitor_chat_reply', { proposeNow: true }, now));
+    replace(step, errorBox({ code: 'FAILED', message: text }), problem ? h('p', { class: 'hint' }, `Problem: ${problem}`) : null, next, h('div', { class: 'row' }, retry, now, cancelButton()));
+    retry.focus();
   };
 
   const startOver = () => h('button', { onclick: () => startForm() }, 'Start a new conversation');
 
   const startForm = () => {
     replace(log);
+    replace(pending);
     replace(message);
     const tool = deps.tool('monitor_chat_start');
     if (!tool) return replace(step, h('p', { class: 'hint' }, 'The AI monitor creator is not available.'));
@@ -445,8 +475,7 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
     go.addEventListener('click', () => {
       const text = request.value.trim();
       if (!text) return request.focus();
-      say('You', text);
-      void send('monitor_chat_start', { request: text }, go);
+      void send('monitor_chat_start', { request: text }, go, [['You', text]]);
     });
     const d = deps.llmDestination();
     replace(
