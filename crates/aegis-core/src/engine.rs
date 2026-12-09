@@ -832,6 +832,10 @@ impl Engine {
     /// exit checks that between its steps.
     pub(crate) fn begin_exit_for_restart(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.exiting_for_restart.store(true, Ordering::SeqCst);
+        // The device page approves nothing more in this copy. This takes the
+        // tickets lock, so a decision being applied now finishes first, and
+        // every later one sees the flag (issue #91).
+        self.turn_off_device_approval();
         let me = self.self_arc().ok()?;
         Some(tokio::spawn(async move { me.exit_now(ExitReason::Quit).await }))
     }
@@ -1270,6 +1274,11 @@ impl Engine {
     /// Sets which plugins are installed and which of their components are on
     /// (plugin id → component ids), and marks the first-run wizard done.
     pub fn set_installed(&self, selection: BTreeMap<String, Vec<String>>) -> AegisResult<Vec<PluginView>> {
+        // A copy that is quitting starts no plugin again after the exit stopped
+        // it, so the selection is not saved either (issue #91).
+        if self.exiting_for_restart() {
+            return Err(restarting());
+        }
         for (plugin_id, components) in &selection {
             let plugin = self.registry.plugin(plugin_id).ok_or_else(|| AegisError::invalid(format!("unknown plugin '{plugin_id}'")))?;
             let known = plugin_component_ids(plugin.as_ref());
@@ -1302,6 +1311,11 @@ impl Engine {
                 }
             }
             if let Some(components) = after {
+                // A restart accepted while this ran: the exit stops the plugins,
+                // so none is started again here.
+                if self.exiting_for_restart() {
+                    return Err(restarting());
+                }
                 plugin.on_unlock(&self.unlock_context(id, components.clone()));
             }
         }
@@ -2031,6 +2045,10 @@ impl Engine {
     }
 
     pub async fn run_tool(&self, origin: Origin, plugin_id: &str, tool_id: &str, args: Value) -> AegisResult<RunOutcome> {
+        // An agent's request runs nothing, and asks for nothing, in a copy that is quitting.
+        if matches!(origin, Origin::Mcp) && self.exiting_for_restart() {
+            return Err(restarting());
+        }
         // Read before the vault is checked, so a change cannot slip into the queue across a lock.
         let epoch = self.executor.epoch();
         // Checked before anything else, so an agent learns nothing about an app-only tool.
@@ -2167,6 +2185,9 @@ impl Engine {
         via: &'static str,
         plan_hash: Option<&str>,
     ) -> AegisResult<TicketView> {
+        if self.exiting_for_restart() {
+            return Err(restarting());
+        }
         let pin = Zeroizing::new(pin);
         let epoch = self.executor.epoch();
         self.before_decision(id, approve, plan_hash)?;
@@ -2196,6 +2217,9 @@ impl Engine {
         const VIA: &str = "device code";
         if !self.device_approval_on() {
             return Err(ticket_not_found());
+        }
+        if self.exiting_for_restart() {
+            return Err(restarting());
         }
         let epoch = self.executor.epoch();
         self.before_decision(id, approve, plan_hash)?;
@@ -2315,6 +2339,12 @@ impl Engine {
     fn apply_decision(&self, epoch: u64, id: &str, approve: bool, comment: Option<String>, via: &'static str) -> AegisResult<TicketView> {
         let comment = comment.map(|c| c.trim().chars().take(MAX_COMMENT_CHARS).collect::<String>()).filter(|c| !c.is_empty());
         let mut store = lock(&self.tickets);
+        // Checked under the tickets lock, which the restart takes after it sets
+        // the flag: a decision either finished before the restart was accepted,
+        // or is refused here and in the check below (issue #91).
+        if self.exiting_for_restart() {
+            return Err(restarting());
+        }
         let ticket = store.get_mut(id, Instant::now()).ok_or_else(ticket_not_found)?;
         if ticket.status != TicketStatus::PendingApproval {
             return Err(ticket_conflict(ticket.status));
@@ -2370,6 +2400,14 @@ impl Engine {
                 self.executor.withdraw(place);
             }
             return Err(ticket_conflict(status));
+        }
+        // A restart accepted while this was prepared: nothing is recorded or run here.
+        if self.exiting_for_restart() {
+            drop(store);
+            if let Some(place) = place {
+                self.executor.withdraw(place);
+            }
+            return Err(restarting());
         }
         // On disk before the ticket changes: an approval that is not
         // recorded is not applied, and the ticket stays pending (ADR 0004 §4.6).
@@ -2783,8 +2821,18 @@ impl Engine {
     /// does not, and forgets every code.
     pub async fn set_device_approval(&self, on: bool, pin: Option<String>) -> AegisResult<()> {
         if on {
+            if self.exiting_for_restart() {
+                return Err(restarting());
+            }
             let pin = Zeroizing::new(pin.unwrap_or_default());
             self.check_pin(&pin).await?;
+            // Again after the PIN check, which a restart may have overtaken. Under
+            // the tickets lock, which the restart takes to turn this off, so the
+            // two cannot cross.
+            let _tickets = lock(&self.tickets);
+            if self.exiting_for_restart() {
+                return Err(restarting());
+            }
             lock(&self.device_misses).clear();
             self.device_tripped.store(false, Ordering::SeqCst);
             self.device_approval.store(true, Ordering::SeqCst);

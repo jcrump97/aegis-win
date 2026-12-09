@@ -259,6 +259,33 @@ async fn stop_drops_connections_that_outlive_the_grace_period() {
 }
 
 #[tokio::test]
+async fn a_request_whose_body_arrives_after_stop_runs_nothing() {
+    // SECURITY_MODEL §5: no agent request lands while a plugin stops. This one
+    // passed the host check before stop(), and its body comes only after stop()
+    // gave up waiting on it.
+    let f = ready().await;
+    let token = f.engine.reveal_mcp_token(PIN.into()).await.unwrap();
+    let handle = aegis_core::mcp::start(f.engine.clone(), Ipv4Addr::LOCALHOST, 0, false, false, Transport::PlainHttp).await.unwrap();
+    let addr = handle.status().url.unwrap().trim_start_matches("http://").trim_end_matches("/mcp").to_owned();
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "demo__fix", "arguments": { "note": "late" } } }).to_string();
+    let mut slow = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    slow.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.stop().await;
+
+    let _ = slow.write_all(body.as_bytes()).await;
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut reply)).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.is_empty() || reply.starts_with("HTTP/1.1 503"), "a stopped server ran the request: {reply}");
+    assert!(f.engine.list_tickets().is_empty(), "the late request asked the owner for nothing");
+}
+
+#[tokio::test]
 async fn loopback_bind_has_no_separate_local_url() {
     let s = server().await;
     assert!(s.url.starts_with("http://127.0.0.1:"));

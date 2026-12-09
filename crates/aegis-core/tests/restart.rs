@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use aegis_core::engine::{Engine, Origin, RunOutcome, SettingsUpdate};
 use aegis_core::restart::restart_elevated;
+use aegis_core::tickets::TicketStatus;
 use aegis_core::{AegisResult, ErrorCode};
 use common::{fixture, ready, Fixture, PIN};
 use serde_json::json;
@@ -315,5 +317,69 @@ async fn first_run_setup_is_refused_while_a_restart_ends_this_copy() {
     go_tx.send(()).unwrap();
     restart.await.unwrap().unwrap();
     assert!(!f.engine.status().vault_exists);
+    f.engine.set_exit_hook(None);
+}
+
+/// Accepts a restart whose exit waits in its hook until `go` is sent.
+async fn restart_held(f: &Fixture) -> (JoinHandle<AegisResult<()>>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, go_rx) = (std::sync::Mutex::new(entered_tx), std::sync::Mutex::new(go_rx));
+    f.engine.set_exit_hook(Some(Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    })));
+    let engine = f.engine.clone();
+    let restart = tokio::spawn(async move { restart_elevated(&engine, || Ok(()), || {}, || {}).await });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30))).await.unwrap().expect("the exit begins");
+    (restart, go_tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_device_page_approves_nothing_while_a_restart_ends_this_copy() {
+    // Two actors (issue #91): an agent asked for a change and the owner holds a
+    // device code for it, then the restart is accepted. While the exit runs,
+    // neither the device page nor the app records an approval this copy would
+    // never run, device approval cannot be turned on again, and the agent can
+    // ask for nothing new.
+    let f = ready().await;
+    let RunOutcome::PendingApproval { ticket } = f.engine.run_tool(Origin::Mcp, "demo", "fix", json!({ "note": "x" })).await.unwrap() else {
+        panic!("expected a ticket");
+    };
+    let id = ticket.ticket_id.clone();
+    f.engine.set_device_approval(true, Some(PIN.into())).await.unwrap();
+    let code = f.engine.device_code(&id).await.unwrap().code;
+    let (restart, go) = restart_held(&f).await;
+    assert!(!f.engine.device_approval_on(), "the restart turned the device page off");
+    assert!(f.engine.decide_on_device(&id, true, &code, None, None).is_err(), "the device page approves nothing");
+    assert_eq!(f.engine.set_device_approval(true, Some(PIN.into())).await.unwrap_err().code, ErrorCode::Conflict, "nor can it be turned on again");
+    assert!(!f.engine.device_approval_on());
+    assert_eq!(f.engine.decide_ticket(&id, true, PIN.into(), None, "app").await.unwrap_err().code, ErrorCode::Conflict, "the app approves nothing either");
+    let again = f.engine.run_tool(Origin::Mcp, "demo", "fix", json!({ "note": "y" })).await;
+    assert_eq!(again.err().map(|e| e.code), Some(ErrorCode::Conflict), "and the agent can ask for nothing new");
+    assert_eq!(f.engine.ticket(&id).unwrap().status, TicketStatus::PendingApproval, "the request is still undecided");
+    let record = f.engine.approval_record(PIN, 1).await.unwrap();
+    let decided = record["events"].as_array().unwrap().iter().filter(|e| e["ticketId"] == id.as_str() && e["event"] == "decided").count();
+    assert_eq!(decided, 0, "no decision was recorded: {record}");
+    go.send(()).unwrap();
+    restart.await.unwrap().unwrap();
+    assert!(started(&f).is_empty(), "nothing ran in the ending copy");
+    f.engine.set_exit_hook(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plugin_selection_is_not_saved_while_a_restart_ends_this_copy() {
+    // Saving the selection tells each changed plugin it unlocked. In a copy
+    // that is quitting it is refused, so no plugin is started again after the
+    // exit stopped it (issue #91).
+    let f = ready().await;
+    let unlocks_before = f.plugin.unlocks.load(Ordering::SeqCst);
+    let (restart, go) = restart_held(&f).await;
+    let changed = BTreeMap::from([("demo".to_owned(), vec![])]);
+    assert_eq!(f.engine.set_installed(changed).unwrap_err().code, ErrorCode::Conflict, "the selection is refused");
+    assert_eq!(f.plugin.unlocks.load(Ordering::SeqCst), unlocks_before, "and no plugin was started again");
+    go.send(()).unwrap();
+    restart.await.unwrap().unwrap();
+    assert_eq!(f.plugin.unlocks.load(Ordering::SeqCst), unlocks_before, "the ending copy started no plugin");
     f.engine.set_exit_hook(None);
 }

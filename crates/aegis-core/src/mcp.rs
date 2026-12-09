@@ -218,11 +218,16 @@ where
 
 // ---- request guards -----------------------------------------------------
 
+/// The answer to anything that reaches a stopped server.
+fn stopped_response() -> Response {
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, "The MCP server has stopped.").into_response();
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 async fn host_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     if *state.stopped.borrow() {
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, "The MCP server has stopped.").into_response();
-        response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
-        return response;
+        return stopped_response();
     }
     let headers = request.headers();
     let host_ok = headers
@@ -268,6 +273,11 @@ fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Respon
 }
 
 async fn mcp_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    // Again once the body is read: a slow body can arrive after the server
+    // stopped, while the plugins stop (SECURITY_MODEL §5).
+    if *state.stopped.borrow() {
+        return stopped_response();
+    }
     if !bearer(&headers).is_some_and(|t| state.engine.mcp_token_matches(t)) {
         let mut response = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "missing or wrong bearer token" }))).into_response();
         response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
@@ -825,6 +835,10 @@ struct PortalForm {
 }
 
 async fn portal_post(State(state): State<AppState>, Path(id): Path<String>, Form(form): Form<PortalForm>) -> Response {
+    // Again once the form is read, as in mcp_post.
+    if *state.stopped.borrow() {
+        return stopped_response();
+    }
     if let Some(off) = device_page_off(&state) {
         return off;
     }
