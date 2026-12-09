@@ -77,6 +77,10 @@ pub struct Session {
     pub apps_requested: bool,
     /// `Some` once the owner agreed; `Some(empty)` is not used for "declined".
     pub running_apps: Option<Vec<String>>,
+    /// The owner pressed "Propose now". It holds until the AI concludes, so
+    /// retrying a turn that failed (the request, or an unusable answer) still
+    /// asks for a proposal (issue #142).
+    pub propose_now: bool,
 }
 
 impl Session {
@@ -90,7 +94,7 @@ impl Session {
         if request.chars().count() > MAX_REQUEST_CHARS {
             return Err(format!("keep the description under {MAX_REQUEST_CHARS} characters"));
         }
-        Ok(Self { generation, request, rounds: Vec::new(), awaiting: Awaiting::Turn, apps_requested: false, running_apps: None })
+        Ok(Self { generation, request, rounds: Vec::new(), awaiting: Awaiting::Turn, apps_requested: false, running_apps: None, propose_now: false })
     }
 
     /// The owner's own words so far, used to keep apps they named in the list.
@@ -101,7 +105,7 @@ impl Session {
 
     /// The AI must conclude: the owner pressed "Propose now", or the question rounds are used up.
     pub fn must_conclude(&self, propose_now: bool) -> bool {
-        propose_now || self.rounds.len() >= MAX_ROUNDS
+        propose_now || self.propose_now || self.rounds.len() >= MAX_ROUNDS
     }
 
     /// Records the owner's answers to the last round. Missing or empty
