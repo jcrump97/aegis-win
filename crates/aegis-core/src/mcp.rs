@@ -218,11 +218,16 @@ where
 
 // ---- request guards -----------------------------------------------------
 
+/// The answer to anything that reaches a stopped server.
+fn stopped_response() -> Response {
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, "The MCP server has stopped.").into_response();
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 async fn host_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     if *state.stopped.borrow() {
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, "The MCP server has stopped.").into_response();
-        response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
-        return response;
+        return stopped_response();
     }
     let headers = request.headers();
     let host_ok = headers
@@ -268,6 +273,11 @@ fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Respon
 }
 
 async fn mcp_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    // Again once the body is read: a slow body can arrive after the server
+    // stopped, while the plugins stop (SECURITY_MODEL §5).
+    if *state.stopped.borrow() {
+        return stopped_response();
+    }
     if !bearer(&headers).is_some_and(|t| state.engine.mcp_token_matches(t)) {
         let mut response = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "missing or wrong bearer token" }))).into_response();
         response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
@@ -498,6 +508,10 @@ async fn tools_call(state: &AppState, id: &Value, params: &Value) -> Response {
             None => rpc_result(id, tool_error(&not_found())),
         };
     }
+    // A copy that is quitting only answers how a request stands (issue #91).
+    if state.engine.exiting_for_restart() {
+        return rpc_result(id, tool_error(&crate::engine::restarting()));
+    }
     if name == CANCEL_TICKET_TOOL {
         let ticket_id = args.get("ticketId").and_then(Value::as_str).unwrap_or_default();
         return match state.engine.cancel_ticket_for(&crate::engine::Origin::Mcp, ticket_id) {
@@ -659,6 +673,16 @@ fn render_ticket(ticket: &TicketView, csrf: Option<&str>, message: Option<(&str,
     body
 }
 
+/// A plan the owner or the assistant wrote is stopped only in the app, so the
+/// page shows no button it could not honour (issue #71).
+fn plan_stop(plan: &PlanMeta, csrf: Option<&str>, label: &str) -> String {
+    if plan.origin == PlanOrigin::Agent {
+        cancel_form(csrf, label)
+    } else {
+        format!("<p>{}</p>", escape_html("Stop it in the AegisWin app if you need to."))
+    }
+}
+
 /// A PIN-free form that only withdraws or stops (it can never make more happen).
 fn cancel_form(csrf: Option<&str>, label: &str) -> String {
     csrf.map(|csrf| {
@@ -740,21 +764,31 @@ fn render_plan(ticket: &TicketView, plan: &PlanMeta, csrf: Option<&str>, message
 <input type=\"hidden\" name=\"plan_hash\" value=\"{}\">\
 {CODE_FIELD}\
 <label for=\"comment\">Note for the agent (optional)</label><textarea id=\"comment\" name=\"comment\" rows=\"2\" maxlength=\"500\"></textarea>\
-<p>{} attempt(s) left for this request.</p><div class=\"row\"><button class=\"approve\" name=\"decision\" value=\"approve\">Approve and run {} step{}</button>\
-<button class=\"decline\" name=\"decision\" value=\"decline\">Decline</button></div></form>",
+<p>{}</p><div class=\"row\"><button class=\"approve\" name=\"decision\" value=\"approve\">Approve and run {} step{}</button>\
+{}</div></form>{}",
             escape_html(csrf),
             escape_html(&plan.hash),
-            ticket.attempts_remaining,
+            // Wrong codes lock only an agent's plan; on any other they cancel the code.
+            if plan.origin == PlanOrigin::Agent {
+                format!("{} attempt(s) left for this request.", ticket.attempts_remaining)
+            } else {
+                format!("{} wrong codes cancel this code. The AegisWin app can show a new one.", crate::tickets::STRIKES_PER_TICKET)
+            },
             ticket.steps.len(),
             if ticket.steps.len() == 1 { "" } else { "s" },
+            // A plan the owner or the assistant wrote is declined only in the
+            // app: declining needs no code, so the page could not tell the owner
+            // from an agent that learned the id (issue #71).
+            if plan.origin == PlanOrigin::Agent { "<button class=\"decline\" name=\"decision\" value=\"decline\">Decline</button>" } else { "" },
+            if plan.origin == PlanOrigin::Agent { String::new() } else { format!("<p>{}</p>", escape_html("To decline it, use the AegisWin app.")) },
         )),
         (TicketStatus::Queued, csrf) => {
             body.push_str("<p>Approved. Another change is running first; the plan starts when it finishes.</p>");
-            body.push_str(&cancel_form(csrf, "Cancel before it starts"));
+            body.push_str(&plan_stop(plan, csrf, "Cancel before it starts"));
         }
         (TicketStatus::Running, csrf) => {
             body.push_str("<p>Approved and running. You can close this page; reload it to see each step.</p>");
-            body.push_str(&cancel_form(csrf, "Stop after this step"));
+            body.push_str(&plan_stop(plan, csrf, "Stop after this step"));
         }
         _ => body.push_str("<p>This plan is closed. You can close this page.</p>"),
     }
@@ -805,6 +839,10 @@ struct PortalForm {
 }
 
 async fn portal_post(State(state): State<AppState>, Path(id): Path<String>, Form(form): Form<PortalForm>) -> Response {
+    // Again once the form is read, as in mcp_post.
+    if *state.stopped.borrow() {
+        return stopped_response();
+    }
     if let Some(off) = device_page_off(&state) {
         return off;
     }
@@ -849,10 +887,17 @@ async fn portal_post(State(state): State<AppState>, Path(id): Path<String>, Form
     }
 }
 
-/// The cancel button: the CSRF token has already been checked.
+/// The cancel button: the CSRF token has already been checked. The page gives
+/// that token to anyone who knows the ticket's id, so it cannot tell the owner
+/// from an agent that learned the id: it cancels as the weaker caller, only
+/// what an agent could cancel with `aegis__cancel_ticket` (issue #71).
 fn portal_cancel(state: &AppState, id: &str) -> Response {
     let csrf = state.engine.ticket_csrf(id);
-    match state.engine.cancel_ticket(id) {
+    let ticket = state.engine.ticket(id);
+    if let Some(ticket) = ticket.as_ref().filter(|t| t.plan.as_ref().is_some_and(|p| p.origin != PlanOrigin::Agent)) {
+        return page(StatusCode::CONFLICT, &render_ticket(ticket, csrf.as_deref(), Some((crate::engine::DEVICE_PAGE_LEAVES_IT, false))));
+    }
+    match state.engine.cancel_ticket_for(&Origin::Mcp, id) {
         Ok(view) => {
             let text = if view.status == TicketStatus::Cancelled { "Cancelled. Nothing more will run." } else { "Stopping after the step that is running now." };
             page(StatusCode::OK, &render_ticket(&view, csrf.as_deref(), Some((text, true))))
