@@ -387,7 +387,9 @@ function monitorChat(deps: MonitorDeps, adjust: (rule: unknown) => void, started
       // nothing new (resending the answers would be ignored).
       replace(message);
       said.forEach(([who, text]) => say(who, text));
-      failed(r.error.message, '', null);
+      // No turn came back to say where the next reply goes, so the settings say it.
+      const d = deps.llmDestination();
+      failed(r.error.message, '', d ? h('p', { class: 'hint' }, `Your next reply goes to ${destinationText(d)}.`) : null);
     } else {
       replace(message, r.error ? errorBox(r.error) : null);
     }

@@ -200,3 +200,19 @@ for (const refusal of preflightRefusals) {
     assert.deepEqual(chat.errors(), [], 'the error is cleared once a step goes through');
   });
 }
+
+test('after a failed AI request the retry step still says where the next reply goes', async () => {
+  const chat = await openChat([{ ok: false, error: llmBroke }, { ok: false, error: llmBroke }, { ok: true, value: questions }, { ok: false, error: llmBroke }]);
+  const destination = 'Your next reply goes to 127.0.0.1, on your local network.';
+  const shown = () => chat.card.querySelectorAll('.hint').map((p) => p.textContent).includes(destination);
+  await chat.ask('watch my game');
+  assert.ok(chat.button('Try again') && shown(), 'after a failed request');
+  chat.button('Try again').click();
+  await settle();
+  assert.ok(chat.button('Try again') && shown(), 'after a failed retry');
+  chat.button('Try again').click();
+  await settle();
+  chat.button('Send answers').click();
+  await settle();
+  assert.ok(chat.button('Try again') && shown(), 'after failed answers');
+});
