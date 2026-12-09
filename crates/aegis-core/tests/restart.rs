@@ -15,7 +15,10 @@ use aegis_core::plan::PlanOrigin;
 use aegis_core::restart::restart_elevated;
 use aegis_core::tickets::TicketStatus;
 use aegis_core::{AegisResult, ErrorCode};
-use common::{fixture, ready, Fixture, PIN};
+use aegis_core::engine::EngineOptions;
+use aegis_core::registry::{Plugin, Registry};
+use aegis_core::vault::KdfParams;
+use common::{fixture, ready, DemoPlugin, Fixture, PIN};
 use serde_json::json;
 use tokio::task::JoinHandle;
 
@@ -391,4 +394,53 @@ async fn the_plugin_selection_is_not_saved_while_a_restart_ends_this_copy() {
     restart.await.unwrap().unwrap();
     assert_eq!(f.plugin.unlocks.load(Ordering::SeqCst), unlocks_before, "the ending copy started no plugin");
     f.engine.set_exit_hook(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_selection_save_that_races_the_restart_still_stops_the_plugins_it_removed() {
+    // The save turns `demo` on and `other` off, and the restart is accepted just
+    // after the selection is saved. `demo` is not started in the quitting copy,
+    // but `other` is still stopped: the exit goes by the saved selection, so
+    // nothing else would stop it.
+    let dir = tempfile::tempdir().unwrap();
+    let (demo, other) = (Arc::new(DemoPlugin::with_id("demo")), Arc::new(DemoPlugin::with_id("other")));
+    let registry = Registry::new(vec![demo.clone() as Arc<dyn Plugin>, other.clone() as Arc<dyn Plugin>]).unwrap();
+    let engine = Engine::new(dir.path().join("data"), registry, EngineOptions { kdf: KdfParams::INSECURE_TEST, elevated: false });
+    engine.setup(PIN.into()).await.unwrap();
+    engine.set_installed(BTreeMap::from([("other".to_owned(), vec![])])).unwrap();
+    let (demo_unlocks, other_locks) = (demo.unlocks.load(Ordering::SeqCst), other.locks.load(Ordering::SeqCst));
+
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let (saved_tx, resume_rx) = (std::sync::Mutex::new(saved_tx), std::sync::Mutex::new(resume_rx));
+    engine.set_selection_hook(Some(Arc::new(move || {
+        let _ = saved_tx.lock().unwrap().send(());
+        let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    })));
+    let saver = engine.clone();
+    let save = tokio::task::spawn_blocking(move || saver.set_installed(BTreeMap::from([("demo".to_owned(), vec![])])));
+    tokio::task::spawn_blocking(move || saved_rx.recv_timeout(Duration::from_secs(30))).await.unwrap().expect("the selection is saved");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, go_rx) = (std::sync::Mutex::new(entered_tx), std::sync::Mutex::new(go_rx));
+    engine.set_exit_hook(Some(Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    })));
+    let restarter = engine.clone();
+    let restart = tokio::spawn(async move { restart_elevated(&restarter, || Ok(()), || {}, || {}).await });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30))).await.unwrap().expect("the exit begins");
+
+    resume_tx.send(()).unwrap();
+    let err = save.await.unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("saved and takes effect in the new copy"), "{}", err.message);
+    assert_eq!(demo.unlocks.load(Ordering::SeqCst), demo_unlocks, "the plugin turned on is not started in the quitting copy");
+    assert_eq!(other.locks.load(Ordering::SeqCst), other_locks + 1, "the plugin turned off is still stopped");
+    go_tx.send(()).unwrap();
+    restart.await.unwrap().unwrap();
+    assert_eq!(demo.unlocks.load(Ordering::SeqCst), demo_unlocks, "the ending copy started no plugin");
+    engine.set_selection_hook(None);
+    engine.set_exit_hook(None);
 }

@@ -113,6 +113,9 @@ pub struct Engine {
     /// Tests only: runs in an unlock just after the vault is kept, before the
     /// plugins are told.
     unlock_kept_hook: Mutex<Option<ExitHook>>,
+    /// Tests only: runs in a plugin-selection save just after the selection
+    /// is saved, before the plugins are told.
+    selection_hook: Mutex<Option<ExitHook>>,
     kdf: KdfParams,
     mcp: tokio::sync::Mutex<Option<McpHandle>>,
     /// Last owner activity, for idle auto-lock.
@@ -454,6 +457,7 @@ impl Engine {
             exit_hook: Mutex::new(None),
             unlock_hook: Mutex::new(None),
             unlock_kept_hook: Mutex::new(None),
+            selection_hook: Mutex::new(None),
             kdf: options.kdf,
             mcp: tokio::sync::Mutex::new(None),
             activity: Mutex::new(Instant::now()),
@@ -881,6 +885,13 @@ impl Engine {
         *lock(&self.unlock_kept_hook) = hook;
     }
 
+    /// Runs `hook` in every plugin-selection save, just after the selection is
+    /// saved and before the plugins are told. Tests only.
+    #[doc(hidden)]
+    pub fn set_selection_hook(&self, hook: Option<ExitHook>) {
+        *lock(&self.selection_hook) = hook;
+    }
+
     async fn exit_now(&self, reason: ExitReason) {
         // An unlock or PIN check already under way finishes first, so it
         // cannot start the MCP server, call a plugin's on_unlock or rewrite
@@ -1298,6 +1309,12 @@ impl Engine {
             s.first_run_completed = true;
             Ok((old, selection.clone()))
         })?;
+        let hook = lock(&self.selection_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        // Set when a restart was accepted while this ran.
+        let mut not_started = false;
         for plugin in self.registry.plugins() {
             let id = &plugin.manifest().id;
             let (before, after) = (old.get(id), new.get(id));
@@ -1312,15 +1329,20 @@ impl Engine {
             }
             if let Some(components) = after {
                 // A restart accepted while this ran: the exit stops the plugins,
-                // so none is started again here. The selection is already saved.
+                // so none is started again here. Every removed plugin is still
+                // stopped above, since the exit goes by the saved selection.
                 if self.exiting_for_restart() {
-                    return Err(AegisError::new(
-                        ErrorCode::Conflict,
-                        "AegisWin is restarting as administrator. The plugin selection was saved and takes effect in the new copy; this copy starts no plugin.",
-                    ));
+                    not_started = true;
+                    continue;
                 }
                 plugin.on_unlock(&self.unlock_context(id, components.clone()));
             }
+        }
+        if not_started {
+            return Err(AegisError::new(
+                ErrorCode::Conflict,
+                "AegisWin is restarting as administrator. The plugin selection was saved and takes effect in the new copy; this copy starts no plugin.",
+            ));
         }
         self.plugins()
     }
