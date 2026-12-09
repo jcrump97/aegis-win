@@ -259,6 +259,90 @@ async fn stop_drops_connections_that_outlive_the_grace_period() {
 }
 
 #[tokio::test]
+async fn a_request_whose_body_arrives_after_stop_runs_nothing() {
+    // SECURITY_MODEL §5: no agent request lands while a plugin stops. This one
+    // passed the host check before stop(), and its body comes only after stop()
+    // gave up waiting on it.
+    let f = ready().await;
+    let token = f.engine.reveal_mcp_token(PIN.into()).await.unwrap();
+    let handle = aegis_core::mcp::start(f.engine.clone(), Ipv4Addr::LOCALHOST, 0, false, false, Transport::PlainHttp).await.unwrap();
+    let addr = handle.status().url.unwrap().trim_start_matches("http://").trim_end_matches("/mcp").to_owned();
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "demo__fix", "arguments": { "note": "late" } } }).to_string();
+    let mut slow = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    slow.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.stop().await;
+
+    let _ = slow.write_all(body.as_bytes()).await;
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut reply)).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.is_empty() || reply.starts_with("HTTP/1.1 503"), "a stopped server ran the request: {reply}");
+    assert!(f.engine.list_tickets().is_empty(), "the late request asked the owner for nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quitting_copy_only_answers_how_a_request_stands() {
+    // SECURITY_MODEL §5: once a restart is accepted, until the server stops,
+    // every agent tool but aegis__check_ticket is refused. A server started
+    // apart from the engine's own stays up through the exit, so the calls can
+    // be made while it runs.
+    use aegis_core::engine::{Origin, RunOutcome};
+    use std::sync::Arc;
+    let f = ready().await;
+    let RunOutcome::PendingApproval { ticket } = f.engine.run_tool(Origin::Mcp, "demo", "fix", json!({ "note": "x" })).await.unwrap() else {
+        panic!("expected a ticket");
+    };
+    let token = f.engine.reveal_mcp_token(PIN.into()).await.unwrap();
+    let handle = aegis_core::mcp::start(f.engine.clone(), Ipv4Addr::LOCALHOST, 0, false, false, Transport::PlainHttp).await.unwrap();
+    let url = handle.status().url.unwrap();
+    let http = reqwest::Client::new();
+    let call = |name: &'static str, arguments: Value| {
+        let (http, url, token) = (http.clone(), url.clone(), token.clone());
+        async move {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } });
+            let response = http.post(&url).bearer_auth(&token).header("accept", "application/json, text/event-stream").json(&body).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.json::<Value>().await.unwrap()["result"].clone()
+        }
+    };
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, go_rx) = (std::sync::Mutex::new(entered_tx), std::sync::Mutex::new(go_rx));
+    f.engine.set_exit_hook(Some(Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    })));
+    let engine = f.engine.clone();
+    let restart = tokio::spawn(async move { aegis_core::restart::restart_elevated(&engine, || Ok(()), || {}, || {}).await });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30))).await.unwrap().expect("the exit begins");
+
+    let status = call("aegis__check_ticket", json!({ "ticketId": ticket.ticket_id })).await;
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(status["structuredContent"]["status"], "pending_approval");
+    for (name, arguments) in [
+        ("aegis__cancel_ticket", json!({ "ticketId": ticket.ticket_id })),
+        ("demo__fix", json!({ "note": "y" })),
+        ("aegis__propose_plan", json!({ "steps": [{ "tool": "demo__fix", "args": { "note": "p" } }] })),
+        ("aegis__diagnose", json!({})),
+    ] {
+        let out = call(name, arguments).await;
+        assert_eq!(out["isError"], true, "{name}: {out}");
+        assert!(out["content"][0]["text"].as_str().unwrap().contains("restarting as administrator"), "{name}: {out}");
+    }
+    assert_eq!(f.engine.list_tickets().len(), 1, "nothing new was opened, and the request was not cancelled");
+    go_tx.send(()).unwrap();
+    restart.await.unwrap().unwrap();
+    handle.stop().await;
+    f.engine.set_exit_hook(None);
+}
+
+#[tokio::test]
 async fn loopback_bind_has_no_separate_local_url() {
     let s = server().await;
     assert!(s.url.starts_with("http://127.0.0.1:"));
