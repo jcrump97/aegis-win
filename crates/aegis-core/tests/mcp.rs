@@ -837,7 +837,7 @@ async fn the_device_page_declines_only_what_an_agent_could_decline_with_the_app_
     let html = s.http.get(&url).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("value=\"decline\""));
     assert!(html.contains("3 attempt(s) left for this request."));
-    // Once: the plan page showed the old words after the new line before 32f37c4 (ledger row 121).
+    // Once: the plan page showed the old words after the new line before 32f37c4 (ledger row 125).
     assert_eq!(html.matches("attempt(s) left").count(), 1, "{html}");
     let csrf = extract_csrf(&html);
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs([("csrf", csrf.as_str()), ("decision", "decline")]).finish();
