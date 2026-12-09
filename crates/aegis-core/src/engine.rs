@@ -1312,9 +1312,12 @@ impl Engine {
             }
             if let Some(components) = after {
                 // A restart accepted while this ran: the exit stops the plugins,
-                // so none is started again here.
+                // so none is started again here. The selection is already saved.
                 if self.exiting_for_restart() {
-                    return Err(restarting());
+                    return Err(AegisError::new(
+                        ErrorCode::Conflict,
+                        "AegisWin is restarting as administrator. The plugin selection was saved and takes effect in the new copy; this copy starts no plugin.",
+                    ));
                 }
                 plugin.on_unlock(&self.unlock_context(id, components.clone()));
             }
@@ -2231,6 +2234,11 @@ impl Engine {
         {
             let now = Instant::now();
             let mut store = lock(&self.tickets);
+            // Again under the tickets lock, which the restart takes once it is
+            // accepted: a right code that raced it is not counted as a wrong one.
+            if self.exiting_for_restart() {
+                return Err(restarting());
+            }
             let ticket = store.get_mut(id, now).ok_or_else(ticket_not_found)?;
             if ticket.status != TicketStatus::PendingApproval {
                 return Err(ticket_conflict(ticket.status));
@@ -2668,6 +2676,10 @@ impl Engine {
     /// in, and dry-run now, so the review shows the exact commands. Nothing
     /// runs until the owner approves with the PIN.
     pub async fn propose_plan(&self, origin: PlanOrigin, request: Value) -> AegisResult<TicketView> {
+        // A plan proposed now could never be approved in this copy (issue #91).
+        if self.exiting_for_restart() {
+            return Err(restarting());
+        }
         if origin == PlanOrigin::Agent {
             self.count_agent_request()?;
         }
@@ -2847,8 +2859,11 @@ impl Engine {
     /// marked revoked under the tickets lock, so it is not given back even if
     /// the feature is turned on again before that decision finishes.
     pub fn turn_off_device_approval(&self) {
+        // Under the tickets lock, which turning it on also takes, so a turn-off
+        // and a turn-on cannot cross.
+        let mut tickets = lock(&self.tickets);
         self.device_approval.store(false, Ordering::SeqCst);
-        lock(&self.tickets).clear_device_codes();
+        tickets.clear_device_codes();
     }
 
     /// Runs `hook` each time a device-page decision has taken its code and
@@ -3225,6 +3240,10 @@ impl Engine {
     /// are all for the app only (ADR 0005 §3).
     pub async fn diagnose_for_agent(&self, lookback_days: u32) -> AegisResult<diagnose::Report> {
         let off = || AegisError::new(ErrorCode::PluginDisabled, "The owner turned off Diagnose for AI agents. Ask them to run Check this PC in the AegisWin app.");
+        // No agent's checks run while this copy stops its plugins (issue #91).
+        if self.exiting_for_restart() {
+            return Err(restarting());
+        }
         if !self.agents_may_diagnose()? {
             return Err(off());
         }
@@ -3383,7 +3402,7 @@ fn too_many_plans() -> AegisError {
     AegisError::new(ErrorCode::Conflict, format!("{MAX_PENDING_PLANS} plans are already waiting for a decision. Wait for those to be decided or to expire."))
 }
 
-fn restarting() -> AegisError {
+pub(crate) fn restarting() -> AegisError {
     AegisError::new(ErrorCode::Conflict, "AegisWin is restarting as administrator, so this copy does nothing more. Use the new copy once it opens.")
 }
 

@@ -508,6 +508,10 @@ async fn tools_call(state: &AppState, id: &Value, params: &Value) -> Response {
             None => rpc_result(id, tool_error(&not_found())),
         };
     }
+    // A copy that is quitting only answers how a request stands (issue #91).
+    if state.engine.exiting_for_restart() {
+        return rpc_result(id, tool_error(&crate::engine::restarting()));
+    }
     if name == CANCEL_TICKET_TOOL {
         let ticket_id = args.get("ticketId").and_then(Value::as_str).unwrap_or_default();
         return match state.engine.cancel_ticket_for(&crate::engine::Origin::Mcp, ticket_id) {

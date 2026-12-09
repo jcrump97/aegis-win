@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aegis_core::engine::{Engine, Origin, RunOutcome, SettingsUpdate};
+use aegis_core::plan::PlanOrigin;
 use aegis_core::restart::restart_elevated;
 use aegis_core::tickets::TicketStatus;
 use aegis_core::{AegisResult, ErrorCode};
@@ -361,6 +362,10 @@ async fn the_device_page_approves_nothing_while_a_restart_ends_this_copy() {
     assert_eq!(f.engine.decide_ticket(&id, true, PIN.into(), None, "app").await.unwrap_err().code, ErrorCode::Conflict, "the app approves nothing either");
     let again = f.engine.run_tool(Origin::Mcp, "demo", "fix", json!({ "note": "y" })).await;
     assert_eq!(again.err().map(|e| e.code), Some(ErrorCode::Conflict), "and the agent can ask for nothing new");
+    let plan = f.engine.propose_plan(PlanOrigin::Agent, json!({ "steps": [{ "tool": "demo__fix", "args": { "note": "p" } }] })).await;
+    assert_eq!(plan.err().map(|e| e.code), Some(ErrorCode::Conflict), "nor propose a plan");
+    assert_eq!(f.engine.diagnose_for_agent(7).await.err().map(|e| e.code), Some(ErrorCode::Conflict), "nor run the checks");
+    assert_eq!(f.engine.list_tickets().len(), 1, "no new request was opened");
     assert_eq!(f.engine.ticket(&id).unwrap().status, TicketStatus::PendingApproval, "the request is still undecided");
     let record = f.engine.approval_record(PIN, 1).await.unwrap();
     let decided = record["events"].as_array().unwrap().iter().filter(|e| e["ticketId"] == id.as_str() && e["event"] == "decided").count();
