@@ -347,6 +347,10 @@ async fn the_device_page_approves_nothing_while_a_restart_ends_this_copy() {
         panic!("expected a ticket");
     };
     let id = ticket.ticket_id.clone();
+    // The device page lives on the MCP server.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let on = SettingsUpdate { mcp_enabled: Some(true), mcp_port: Some(port), ..Default::default() };
+    assert!(f.engine.update_settings(on).await.unwrap().mcp.status.running);
     f.engine.set_device_approval(true, Some(PIN.into())).await.unwrap();
     let code = f.engine.device_code(&id).await.unwrap().code;
     let (restart, go) = restart_held(&f).await;
