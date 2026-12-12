@@ -60,13 +60,16 @@ Open issues: #151
 | Fix | For `fixed`, the commit that fixed it, which comes after the round's last commit; otherwise `-`. |
 | Test | For `fixed`, the test that fails without the fix, as `path :: test name`, in a `.rs`, `.mjs`, `.cjs`, `.js`, `.ts` or `.tsx` file; otherwise `-`. |
 
-A cell may be wrapped in backticks. A `|` inside a cell is written `\|`.
+A cell may be wrapped in backticks. A `|` inside a cell is written `\|`; a backslash keeps the character after it, so `\\|` is a backslash that ends the cell, as on GitHub.
 
 **What GitHub shows is what is checked.** People read the description rendered, so the check refuses anything that could render differently from how it reads it:
 
-- the heading in any other form: indented, closed (`## Reviews ##`), another level or case, underlined, or HTML;
-- `## Reviews` without a blank line above it, a `<pre>`, `<script>`, `<style>` or `<textarea>` block, a comment written `<!-->` or `<!--->`, a comment marker on a line with code, or a carriage return that is not part of a line ending, anywhere in the description;
-- in the section: HTML (an HTML comment is allowed and hidden, as on GitHub), an indented line, a code fence, a quote, a rule, a line with `|` that is not a table row, a table not set off by a blank line or a heading, a table line that does not start and end with `|`, and a row or separator whose cell count differs from the header's.
+- anywhere in the description, any HTML outside code: a tag, `<?`, `<![CDATA[`, `<!X`, and a comment anywhere but on lines of its own. A comment is allowed only when it starts a line with `<!--`, has a blank line (or another comment, or the start of the description) above it, ends with `-->` at the end of a line, and is not written `<!-->`, `<!--->` or with `--!>`; it is hidden, as on GitHub. Code spans (`` `<b>` ``), autolinks (`<https://…>`, `<name@example.com>`) and an escaped `\<` are not HTML. In a line with `|`, code spans are also read cell by cell, because a table row ends a code span at the cell's edge;
+- a heading other than `## Reviews` that could read as the record's: one with "review" anywhere in it (`## Code reviews`, `### Review`, `## reviews`, `## Reviews ##`, indented), an invisible character, or a word that mixes Latin letters with another script (a Cyrillic `е`);
+- `## Reviews` without a blank line (or a comment) above it, a line of `=` or `-` directly under text (which makes the text above it a heading, however many lines it has), a code fence that does not start in the first column (inside a list item GitHub ends the fence with the list), and a carriage return that is not part of a line ending;
+- in the section: an indented line, a code fence, a quote, a rule, a line with `|` that is not a table row, a table not set off by a blank line or a heading, a table line that does not start and end with `|`, and a row or separator whose cell count differs from the header's.
+
+The check reads the description line by line; it is not a full Markdown renderer. These rules close the ways of making the rendered record differ from the read one that are known; one nobody has found yet would not be caught.
 
 ## What the check fails on
 
@@ -78,7 +81,7 @@ The check fails closed: anything it cannot read is a problem, not a skip.
 4. A round's CI run does not exist, is not a `ci.yml` run on `pull_request`, did not run on its stated SHA, did not succeed, or is not on the round's last commit.
 5. The head's CI is not green. For each Actions workflow, the newest run on the head counts (by workflow file, so another workflow cannot stand in for the build by reusing a job name); `ci.yml` and `check-messages.yml` must have run on the pull request; for each other app's check (CodeQL, for one), the newest run of each name counts. Every one must have finished as success, neutral or skipped. This check's own workflow is left out. The check waits up to 60 minutes for the head's CI to finish, and only when the record holds otherwise.
 6. A `Where` path is not a file at the round's last commit (a directory, link or submodule is not), or has fewer lines than cited.
-7. A fix commit does not come after the round's last commit; a fixed finding's test file is not a file at the head, or does not define the named test (a `fn` under `#[test]` in Rust, a `test(` or `it(` call with that name in a script). Files are read through the contents API at that SHA, never code search.
+7. A fix commit does not come after the round's last commit; a fixed finding's test file is not a file at the head, or does not define the named test (a `fn` under a `#[test]` attribute at the start of a line in Rust, a `test(` or `it(` call with that name in a script; a test inside a comment does not count). Files are read through the contents API at that SHA, never code search.
 8. A cited issue (`filed #N`, `Open issues:`) does not exist or is a pull request; a filed issue that is still open is not listed in `Open issues:`; an issue listed there is closed.
 9. A `must-fix` or `should-fix` finding is `open`. On a bug-fix pull request (title starting `(fix)` or `(security)`), any finding left `open` fails, minor included (AGENTS.md §3).
 10. The pull request has 250 commits or more (GitHub lists no more, so coverage cannot be checked), or the record needs more than 30 rounds, 100 findings, 800 API calls or a 256 KiB description.
@@ -87,17 +90,18 @@ Notes (shown, not failing): a `minor` finding still open on a standard pull requ
 
 ## What it cannot check
 
-It checks that what the record cites exists and agrees with GitHub. It cannot check that a review happened, that the reviewer was a fresh session (a session id is checked only for its form), that the date is when the review was done, that a test fails without its fix or that the fix commit touched what the finding names, that a finding's text is true, or that an issue's title matches its finding. Plain sentences in the section are not read. A section inside a collapsed `<details>` block elsewhere in the description is shown only when opened. On a bug-fix pull request, whether the maintainer agreed to send a finding to an issue is not recorded, so it is a note.
+It checks that what the record cites exists and agrees with GitHub. It cannot check that a review happened, that the reviewer was a fresh session (a session id is checked only for its form), that the date is when the review was done, that a test fails without its fix or that the fix commit touched what the finding names, that a finding's text is true, or that an issue's title matches its finding. Plain sentences in the section are not read. On a bug-fix pull request, whether the maintainer agreed to send a finding to an issue is not recorded, so it is a note.
 
 ## Snapshot
 
-The `snapshot-reviews` job runs on every event, has no concurrency group and makes no API call. It writes to its job summary, from the event that started the run: the SHA-256 of the whole description (over its UTF-8 bytes), the SHA-256 and text of the Reviews section as the check reads it (comments blanked, line endings as `\n`), and on an edit the SHA-256 of the description and section the edit replaced (from the event's `changes`). So each version of the record that GitHub sent an event for stays in the run history, and a hash that differs from the last run's shows the record changed. Runs and their summaries are kept for the repository's log retention period.
+The `snapshot-reviews` job runs on every event, has no concurrency group and makes no API call. It writes to its job summary, from the event that started the run: the SHA-256 of the whole description (over its UTF-8 bytes), the Reviews section's text as written (comments included, line endings as `\n`) with its SHA-256, the SHA-256 of the section as the check reads it (comments blanked), and on an edit the SHA-256 of the description and of the section the edit replaced (from the event's `changes`). So each version of the record that GitHub sent an event for stays in the run history, and a hash that differs from the last run's shows the record changed. Runs and their summaries are kept for the repository's log retention period, and anyone with write access to the repository can delete a run, so the snapshot shows edits to people who cannot.
 
 The `verify-reviews` job checks the description from the same event (not a later live one) and repeats the section's hash next to its verdict. A newer event cancels an older `verify-reviews` run, so the check shown is the newest; the snapshot job is not cancelled.
 
 ## Why it runs this way
 
-- `pull_request_target` runs the workflow file and script from the base branch, so a pull request cannot loosen the check it is judged by. A pull request into another branch (a stacked one) is checked by that branch's copy. Each job checks out the base commit only and reads the pull request from the event and the REST API; neither checks out, builds or runs pull request code.
+- `pull_request_target` runs the workflow file and script from the base branch, so a pull request cannot loosen the check it is judged by. It runs only on pull requests into `main`: `ci.yml`, whose runs a record cites, runs only on those, and GitHub may take this workflow from the default branch whatever the base. A pull request stacked on another branch is not checked until it is retargeted to `main`. Each job checks out the base commit only and reads the pull request from the event and the REST API; neither checks out, builds or runs pull request code.
+- Because the workflow comes from `main`, a change to it or to the script takes effect only once it is merged; the pull request that adds or changes the check is checked by the copy already on `main`, if any.
 - The token is read-only (`contents`, `pull-requests`, `issues`, `actions`, `checks`: read). The snapshot and the verdict go to job summaries, which need no write scope.
 - The description and every file the script reads are untrusted. They are parsed with plain string handling, never evaluated, and never put on a command line; the run log switches workflow commands off while untrusted text prints.
 - It is not a required status check. Making it one is a repository setting for the maintainer.

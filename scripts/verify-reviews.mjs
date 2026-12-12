@@ -44,9 +44,16 @@ export const safePath = (p) => SAFE_PATH.test(p) && !p.split('/').some((part) =>
 const workflowPath = (run) => String(run?.path ?? '').replace(/@.*$/, '');
 
 // ---------------------------------------------------------------- Markdown, read the way GitHub renders it
+//
+// The description is read line by line. The only HTML allowed anywhere is an HTML comment on lines of
+// its own, set off by a blank line above it; any other HTML (a tag, a comment inside a line, `<?`,
+// `<![CDATA[`) is refused, because GitHub would show or hide it in ways a line reader cannot follow.
+// A code fence counts only when it starts in the first column, so it cannot belong to a list or quote
+// that GitHub ends sooner than the fence.
 
+const FENCE_AT_START = /^(`{3,}|~{3,})(.*)$/;
 const fenceOpen = (line) => {
-  const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  const m = line.match(FENCE_AT_START);
   // A backtick fence's info string may not hold a backtick; such a line is not a fence.
   return m && !(m[1][0] === '`' && m[2].includes('`')) ? m[1] : null;
 };
@@ -54,122 +61,158 @@ const fenceCloses = (line, fence) => {
   const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
   return Boolean(m && m[1][0] === fence[0] && m[1].length >= fence.length);
 };
+const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
+const COMMENT_START = /^ {0,3}<!--/;
+const COMMENT_MARKS = /<!--|-->|--!>/;
 
-/**
- * The description with every HTML comment outside a fenced code block turned into spaces (line breaks
- * kept), so the parser sees what GitHub shows: a comment hides its text, and the spaces keep a line
- * that began with a comment from becoming a heading or a fence.
- */
-export function stripComments(text) {
-  const out = [];
-  let fence = null;
-  let inComment = false;
-  for (const line of text.split('\n')) {
-    if (fence !== null) {
-      if (fenceCloses(line, fence)) fence = null;
-      out.push(line);
+/** A line's text outside code spans, read as GitHub reads it: a backslash escapes the next character. */
+export function outsideCode(line) {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      out += '  ';
+      i += 2;
       continue;
     }
-    let rest = line;
-    let done = '';
-    if (inComment) {
-      const end = rest.indexOf('-->');
-      if (end < 0) {
-        out.push(' '.repeat(rest.length));
-        continue;
+    if (line[i] === '`') {
+      let n = 0;
+      while (line[i + n] === '`') n += 1;
+      // The span closes at the next run of exactly as many backticks.
+      let j = i + n;
+      let close = -1;
+      while (j < line.length) {
+        if (line[j] !== '`') {
+          j += 1;
+          continue;
+        }
+        let m = 0;
+        while (line[j + m] === '`') m += 1;
+        if (m === n) {
+          close = j;
+          break;
+        }
+        j += m;
       }
-      done = ' '.repeat(end + 3);
-      rest = rest.slice(end + 3);
-      inComment = false;
-    } else if (fenceOpen(line)) {
-      fence = fenceOpen(line);
-      out.push(line);
+      if (close < 0) {
+        out += line.slice(i, i + n);
+        i += n;
+      } else {
+        out += ' '.repeat(close + n - i);
+        i = close + n;
+      }
       continue;
     }
-    for (;;) {
-      const start = rest.indexOf('<!--');
-      if (start < 0) break;
-      const end = rest.indexOf('-->', start + 4);
-      if (end < 0) {
-        done += rest.slice(0, start) + ' '.repeat(rest.length - start);
-        rest = '';
-        inComment = true;
-        break;
-      }
-      done += rest.slice(0, start) + ' '.repeat(end + 3 - start);
-      rest = rest.slice(end + 3);
-    }
-    out.push(done + rest);
-  }
-  return out.join('\n');
-}
-
-/** Lines, each marked when it sits inside a fenced code block. */
-function linesOf(text) {
-  const out = [];
-  let fence = null;
-  for (const line of text.split('\n')) {
-    if (fence === null) {
-      fence = fenceOpen(line);
-      out.push({ text: line, fenced: fence !== null });
-    } else {
-      if (fenceCloses(line, fence)) fence = null;
-      out.push({ text: line, fenced: true });
-    }
+    out += line[i];
+    i += 1;
   }
   return out;
 }
 
-const atx = (line) => line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/);
-const namesReviews = (text) => /^\s*reviews?\b/i.test(text ?? '');
-const EXACT_HEADING = /^## Reviews[ \t]*$/;
-const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
+const AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*>/g;
+const htmlIn = (text) => /<[A-Za-z!/?]/.test(outsideCode(text).replace(AUTOLINK, ''));
+/**
+ * Whether a line holds HTML outside code. A line with a pipe may be a table row, where GitHub reads
+ * code spans cell by cell, so it is checked both whole and cell by cell.
+ */
+export const hasHtml = (line) => htmlIn(line) || (line.includes('|') && splitRow(line).some(htmlIn));
 
 /**
- * Problems with the description as a whole, where GitHub would show something other than what this
- * script reads: a carriage return that is not part of a line ending; a heading that names reviews in
- * any form but the one exact `## Reviews` line; an exact heading not set off by a blank line (an HTML
- * block above it would swallow it); an HTML block that runs past blank lines; a comment marker inside
- * code or in a form GitHub may read differently.
+ * The description's lines as GitHub reads them: `text` with HTML comments turned into spaces (so a
+ * line that held only a comment reads as blank), `fenced` inside a code fence, `comment` for a comment
+ * line, and the problems found on the way.
  */
-export function checkDescription(body) {
+export function scanDescription(body) {
   const problems = [];
   if (/\r(?!\n)/.test(body)) problems.push('the description has a carriage return that is not part of a line ending');
-  const raw = linesOf(body.replace(/\r\n/g, '\n'));
-  raw.forEach(({ text, fenced }, i) => {
-    if (fenced) return;
-    if (/<!---?>/.test(text)) problems.push(`description line ${i + 1}: write an HTML comment as "<!-- text -->"`);
-    if (text.includes('`') && /<!--|-->/.test(text)) problems.push(`description line ${i + 1}: an HTML comment marker on a line with code`);
+  const lines = [];
+  let fence = null;
+  let inComment = false;
+  body.replace(/\r\n/g, '\n').split('\n').forEach((raw, i) => {
+    const where = `description line ${i + 1}`;
+    const blankOut = () => lines.push({ text: ' '.repeat(raw.length), raw, fenced: false, comment: true });
+    if (fence !== null) {
+      if (fenceCloses(raw, fence)) fence = null;
+      lines.push({ text: raw, raw, fenced: true, comment: false });
+      return;
+    }
+    if (inComment) {
+      if (raw.includes('--!>')) problems.push(`${where}: "--!>" ends an HTML comment early on GitHub`);
+      const end = raw.indexOf('-->');
+      if (end >= 0) {
+        inComment = false;
+        if (!isBlank(raw.slice(end + 3))) problems.push(`${where}: text after "-->" shows on GitHub; end the comment at the end of its line`);
+      }
+      blankOut();
+      return;
+    }
+    if (COMMENT_START.test(raw)) {
+      if (i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: an HTML comment starts after a blank line`);
+      const body2 = raw.replace(COMMENT_START, '');
+      if (/^-?>/.test(body2) || raw.includes('--!>')) problems.push(`${where}: write an HTML comment as "<!-- text -->"`);
+      const end = body2.indexOf('-->');
+      if (end < 0) inComment = true;
+      else if (!isBlank(body2.slice(end + 3))) problems.push(`${where}: text after "-->" shows on GitHub; end the comment at the end of its line`);
+      blankOut();
+      return;
+    }
+    const opened = fenceOpen(raw);
+    if (opened) {
+      fence = opened;
+      lines.push({ text: raw, raw, fenced: true, comment: false });
+      return;
+    }
+    if (/^ {1,3}(`{3,}|~{3,})/.test(raw)) problems.push(`${where}: a code fence starts in the first column`);
+    if (COMMENT_MARKS.test(outsideCode(raw))) problems.push(`${where}: an HTML comment goes on lines of its own, starting with "<!--" and ending with "-->"`);
+    else if (hasHtml(raw)) problems.push(`${where}: HTML is not allowed in the description (only an HTML comment on lines of its own)`);
+    lines.push({ text: raw, raw, fenced: false, comment: false });
   });
-  const lines = linesOf(stripComments(body.replace(/\r\n/g, '\n')));
+  if (inComment) problems.push('an HTML comment is never closed with "-->", so GitHub hides the rest of the description');
+  return { lines, problems };
+}
+
+/** The description with every comment line turned into spaces, line breaks kept. */
+export const stripComments = (body) => scanDescription(body).lines.map((l) => l.text).join('\n');
+
+const atx = (line) => line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/);
+const EXACT_HEADING = /^## Reviews[ \t]*$/;
+/** Text that could pass for "Reviews" to a reader: the word anywhere, invisible characters, or a word mixing Latin with another script. */
+const mayReadAsReviews = (text) => /review/i.test(text) || /\p{Cf}/u.test(text) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(text);
+
+/**
+ * Problems with the description as a whole: everything scanDescription finds, any heading that could
+ * read as the record's other than the one exact `## Reviews` line, that line without a blank line (or
+ * a comment line) above it, and any underlined (setext) heading, whose text the line reader cannot
+ * see as one.
+ */
+export function checkDescription(body) {
+  const { lines, problems } = scanDescription(body);
   for (let i = 0; i < lines.length; i += 1) {
-    const { text, fenced } = lines[i];
-    if (fenced) continue;
+    const { text, fenced, comment } = lines[i];
+    if (fenced || comment) continue;
     const where = `description line ${i + 1}`;
     const h = atx(text);
-    if (h && namesReviews(h[2]) && !EXACT_HEADING.test(text)) problems.push(`${where}: a heading that names reviews must be exactly "## Reviews" (found "${text.trim()}")`);
+    if (h && !EXACT_HEADING.test(text) && mayReadAsReviews(h[2] ?? '')) problems.push(`${where}: only the record's own heading may name reviews, and it must be exactly "## Reviews" (found "${text.trim()}")`);
     if (EXACT_HEADING.test(text) && i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: "## Reviews" comes after a blank line`);
-    if (/<h[1-6]\b[^>]*>\s*reviews?\b/i.test(text)) problems.push(`${where}: an HTML heading that names reviews; the record's heading is "## Reviews"`);
-    if (/^ {0,3}<(script|pre|style|textarea)(\s|>|$)/i.test(text)) problems.push(`${where}: a <${text.trim().slice(1).split(/[\s>]/)[0]}> block, which GitHub runs on past blank lines`);
-    const next = lines[i + 1];
-    if (!h && next && !next.fenced && /^ {0,3}(=+|-+)[ \t]*$/.test(next.text) && namesReviews(text) && !/^ {4}/.test(text)) {
-      problems.push(`${where}: a heading underlined with "${next.text.trim()}" that names reviews; the record's heading is "## Reviews"`);
+    if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && i > 0 && !isBlank(lines[i - 1].text) && !lines[i - 1].fenced) {
+      problems.push(`${where}: a line of "${text.trim()[0]}" under text makes that text a heading; put a blank line above it`);
     }
   }
   return problems;
 }
 
 /**
- * The `## Reviews` section, HTML comments blanked, from its heading to the next level-one or level-two
- * heading or the end. `count` is how many exact `## Reviews` headings the description has.
+ * The `## Reviews` section: `text` as the check reads it (comment lines blank, line endings `\n`) and
+ * `raw` as the description holds it, from the heading to the next level-one or level-two heading or
+ * the end. `count` is how many exact `## Reviews` headings the description has.
  */
 export function extractReviews(body) {
-  const lines = linesOf(stripComments((body ?? '').replace(/\r\n/g, '\n')));
+  const { lines } = scanDescription(body ?? '');
   let start = -1;
   let end = lines.length;
   let count = 0;
   for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].fenced) continue;
+    if (lines[i].fenced || lines[i].comment) continue;
     if (EXACT_HEADING.test(lines[i].text)) {
       count += 1;
       if (start < 0) start = i;
@@ -178,20 +221,23 @@ export function extractReviews(body) {
       end = i;
     }
   }
-  if (start < 0) return { text: null, count };
-  return { text: `${lines.slice(start, end).map((l) => l.text).join('\n')}\n`, count };
+  if (start < 0) return { text: null, raw: null, count };
+  const part = lines.slice(start, end);
+  return { text: `${part.map((l) => l.text).join('\n')}\n`, raw: `${part.map((l) => l.raw).join('\n')}\n`, count };
 }
 
-/** Table cells, split on `|` that is not escaped, with the outer pipes dropped and cells trimmed. */
+/**
+ * Table cells as GitHub splits them: a backslash and the character after it stay together (so `\|` is
+ * a pipe in the cell and `\\|` ends the cell), the outer pipes are dropped and cells are trimmed.
+ */
 export function splitRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
   const cells = [];
   let cur = '';
   for (let i = 0; i < s.length; i += 1) {
-    if (s[i] === '\\' && s[i + 1] === '|') {
-      cur += '|';
+    if (s[i] === '\\' && i + 1 < s.length) {
+      cur += s[i + 1] === '|' ? '|' : s[i] + s[i + 1];
       i += 1;
     } else if (s[i] === '|') {
       cells.push(cur.trim());
@@ -200,14 +246,13 @@ export function splitRow(line) {
       cur += s[i];
     }
   }
-  cells.push(cur.trim());
+  if (cur.trim() !== '' || !s.endsWith('|')) cells.push(cur.trim());
   return cells;
 }
 
 const isSeparator = (cells) => cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
-const isTableLine = (line) => line.startsWith('|') && line.endsWith('|') && !line.endsWith('\\|');
-/** HTML outside code spans: GitHub renders or hides it, so the section may not hold any. */
-const hasHtml = (line) => /<[A-Za-z!/?]/.test(line.replace(/(`+)(?:(?!\1)[\s\S])*?\1/g, ''));
+/** A table line: starts with `|` and ends with a `|` that no backslash escapes. */
+const isTableLine = (line) => line.startsWith('|') && /(^|[^\\])(\\\\)*\|$/.test(line);
 /** A cell's value with one pair of surrounding backticks taken off. */
 const bare = (cell) => {
   const m = cell.match(/^`([^`]*)`$/);
@@ -329,7 +374,6 @@ export function parseReviews(section) {
       i += 1;
       continue;
     }
-    if (hasHtml(text)) problems.push(`${where}: HTML is not allowed in the Reviews section`);
     const heading = text.match(/^### Round (\d+)[ \t]*$/);
     if (heading) {
       if (openIssuesLines > 0) problems.push(`${where}: the "Open issues:" line comes after the last round`);
@@ -373,7 +417,7 @@ export function parseReviews(section) {
         if (!isTableLine(row)) {
           problems.push(`${rowWhere}: every line of a table starts and ends with "|", and a blank line ends the table`);
           ragged = true;
-        } else if (block.length > 0 && hasHtml(row)) problems.push(`${rowWhere}: HTML is not allowed in the Reviews section`);
+        }
         block.push({ cells: splitRow(row), where: rowWhere });
         i += 1;
       }
@@ -437,16 +481,66 @@ const countLines = (text) => {
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
- * Whether the file defines a test of that name: in Rust a `fn` under a `#[test]` (or `#[tokio::test]`)
- * attribute, in a script a `test(` or `it(` call whose first argument is that name in quotes.
+ * Source code with its comments turned into spaces (line breaks kept), so a commented-out test does
+ * not count. Strings are kept: in a script `'`, `"` and `` ` `` open one, in Rust only `"` does (a
+ * `'` there may start a lifetime), and Rust block comments nest.
+ */
+export function stripCodeComments(source, rust) {
+  const quotes = rust ? '"' : '\'"`';
+  let out = '';
+  let i = 0;
+  const blank = (text) => text.replace(/[^\n]/g, ' ');
+  while (i < source.length) {
+    const c = source[i];
+    const char = rust && c === "'" ? source.slice(i).match(/^'(?:\\.[^']{0,9}|[^\\'\n])'/) : null;
+    if (char) {
+      out += char[0];
+      i += char[0].length;
+    } else if (quotes.includes(c)) {
+      let j = i + 1;
+      while (j < source.length && source[j] !== c && !(c !== '`' && source[j] === '\n')) j += source[j] === '\\' ? 2 : 1;
+      out += source.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '/' && source[i + 1] === '/') {
+      let j = source.indexOf('\n', i);
+      if (j < 0) j = source.length;
+      out += blank(source.slice(i, j));
+      i = j;
+    } else if (c === '/' && source[i + 1] === '*') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < source.length && depth > 0) {
+        if (source[j] === '*' && source[j + 1] === '/') {
+          depth -= 1;
+          j += 2;
+        } else if (rust && source[j] === '/' && source[j + 1] === '*') {
+          depth += 1;
+          j += 2;
+        } else j += 1;
+      }
+      out += blank(source.slice(i, j));
+      i = j;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether the file defines a test of that name, comments aside: in Rust a `fn` under a `#[test]` (or
+ * `#[tokio::test]`) attribute at the start of a line, in a script a `test(` or `it(` call whose first
+ * argument is that name in quotes.
  */
 export function definesTest(file, source, name) {
   const n = escapeRegExp(name);
   if (file.endsWith('.rs')) {
-    const between = String.raw`(?:\s|#\[[^\]\n]*\]|//[^\n]*\n)*`;
-    return new RegExp(String.raw`#\[(?:\w+::)*test(?:\([^)\n]*\))?\]${between}(?:pub(?:\([^)\n]*\))?\s+)?(?:async\s+)?fn\s+${n}\s*[<(]`).test(source);
+    const code = stripCodeComments(source, true);
+    const between = String.raw`(?:\s|#\[[^\]\n]*\])*`;
+    return new RegExp(String.raw`^[ \t]*#\[(?:\w+::)*test(?:\([^)\n]*\))?\]${between}(?:pub(?:\([^)\n]*\))?\s+)?(?:async\s+)?fn\s+${n}\s*[<(]`, 'm').test(code);
   }
-  if (/\.(m?js|cjs|ts|tsx)$/.test(file)) return new RegExp(`\\b(test|it)\\s*\\(\\s*(['"\`])${n}\\2`).test(source);
+  if (/\.(m?js|cjs|ts|tsx)$/.test(file)) return new RegExp(`\\b(test|it)\\s*\\(\\s*(['"\`])${n}\\2`).test(stripCodeComments(source, false));
   return false;
 }
 
@@ -653,18 +747,25 @@ export function snapshot(text) {
 export function snapshotEvent(event) {
   const pull = event.pull_request ?? {};
   const body = pull.body ?? '';
-  const section = extractReviews(body).text;
+  const { text: section, raw } = extractReviews(body);
   const action = String(event.action ?? '').replace(/[^a-z_]/g, '');
   const headSha = String(pull.head?.sha ?? '').replace(/[^0-9a-f]/g, '');
   const out = [`## Reviews record snapshot: pull request #${Number(pull.number)}`, '', `Event: ${action}, head \`${headSha}\``, '', `Description SHA-256: \`${sha256(body)}\``, ''];
   if (section === null) out.push('The description has no `## Reviews` section.', '');
   else {
-    const s = snapshot(section);
-    out.push(`Reviews section SHA-256: \`${s.sha256}\``, '', `${s.fence}text`, section.slice(0, -1), s.fence, '');
+    const s = snapshot(raw);
+    out.push(
+      `Reviews section SHA-256: \`${s.sha256}\` as written, \`${sha256(section)}\` as checked (HTML comments blanked)`,
+      '',
+      `${s.fence}text`,
+      raw.slice(0, -1),
+      s.fence,
+      '',
+    );
   }
   const before = event.changes?.body?.from;
   if (typeof before === 'string') {
-    const prev = extractReviews(before).text;
+    const prev = extractReviews(before).raw;
     out.push(`This edit replaced a description with SHA-256 \`${sha256(before)}\`${prev === null ? ' and no Reviews section' : `, whose Reviews section had SHA-256 \`${sha256(prev)}\``}.`, '');
   }
   return out.join('\n');

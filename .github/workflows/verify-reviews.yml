@@ -16,8 +16,10 @@ permissions:
   checks: read
 
 on:
-  # No branch filter: a pull request stacked on another branch is checked by that branch's copy.
+  # Only pull requests into main: ci.yml, which a record cites, runs only on those, and GitHub may run
+  # pull_request_target from the default branch's copy of this file whatever the base.
   pull_request_target:
+    branches: [main]
     types: [opened, edited, synchronize, reopened]
 
 jobs:

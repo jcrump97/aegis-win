@@ -120,7 +120,10 @@ A section inside a fence is not the record.
 
 ### Round 1
 
-Prose here is allowed, and <!-- a comment --> is hidden.
+Prose here is allowed.
+
+<!-- A comment on lines of its own
+is hidden. -->
 
 | Field | Value |
 |---|---|
@@ -184,13 +187,15 @@ test('Reviews record: the section is cut where GitHub ends it, with comments bla
   assert.equal(count, 1, 'the fenced "## Reviews" is not counted');
   assert.ok(text.startsWith('## Reviews\n\n### Round 1'));
   assert.ok(text.endsWith('Open issues: #12\n\n'), 'the section ends at the next level-two heading');
-  assert.ok(!text.includes('a comment') && text.includes(`Prose here is allowed, and ${' '.repeat(18)} is hidden.`), 'a comment becomes spaces');
+  assert.ok(!text.includes('A comment') && text.includes(`Prose here is allowed.\n\n${' '.repeat(34)}\n${' '.repeat(14)}\n\n| Field`), 'a comment becomes spaces');
+  assert.equal(extractReviews(GOOD).raw, text.replace(`${' '.repeat(34)}\n${' '.repeat(14)}`, '<!-- A comment on lines of its own\nis hidden. -->'), 'raw keeps what the description holds');
   assert.equal(extractReviews(GOOD.replace(/\n/g, '\r\n')).text, text, 'CRLF reads the same');
-  assert.deepEqual(extractReviews('no section'), { text: null, count: 0 });
+  assert.deepEqual(extractReviews('no section'), { text: null, raw: null, count: 0 });
   assert.equal(extractReviews(`${GOOD}\n## Reviews\n`).count, 2);
   assert.ok(!extractReviews(`${GOOD}\n## Reviews\nlater\n`).text.includes('later'), 'a second section ends the first');
   assert.deepEqual(splitRow('| a | b \\| c | `d` |'), ['a', 'b | c', '`d`']);
-  assert.equal(stripComments('a <!-- b\nc --> d\n```\n<!-- e -->\n```'), `a${' '.repeat(7)}\n${' '.repeat(6)}d\n\`\`\`\n<!-- e -->\n\`\`\``, 'a comment spans lines, but not inside a fence');
+  assert.deepEqual(splitRow('| a \\\\| b |'), ['a \\\\', 'b'], 'an escaped backslash does not escape the pipe after it');
+  assert.equal(stripComments('a\n\n<!-- b\nc -->\n```\n<!-- e -->\n```'), `a\n\n${' '.repeat(6)}\n${' '.repeat(5)}\n\`\`\`\n<!-- e -->\n\`\`\``, 'a comment spans lines, but not inside a fence');
 });
 
 // Ways to make GitHub show something other than what the script reads. Each must fail.
@@ -201,18 +206,34 @@ const RENDER_CASES = [
   ['a lowercase heading', (b) => `${b}\n## reviews\n`, /must be exactly "## Reviews"/],
   ['a closed heading', (b) => `${b}\n## Reviews ##\n`, /must be exactly "## Reviews"/],
   ['a heading at another level', (b) => `${b}\n### Review\n`, /must be exactly "## Reviews"/],
-  ['an underlined heading', (b) => `${b}\nReviews\n=======\n`, /a heading underlined with "=======" that names reviews/],
-  ['an underlined heading with dashes', (b) => `${b}\nReviews\n--\n`, /a heading underlined with "--"/],
-  ['an HTML heading', (b) => `${b}\n<h2>Reviews</h2>\n`, /an HTML heading that names reviews/],
+  ['a heading with more words', (b) => `${b}\n## Code reviews\n`, /must be exactly "## Reviews"/],
+  ['a heading with a Cyrillic letter', (b) => `${b}\n## R\u0435views\n`, /must be exactly "## Reviews"/],
+  ['a heading with an invisible character', (b) => `${b}\n## Re\u200bviews\n`, /must be exactly "## Reviews"/],
+  ['an underlined heading', (b) => `${b}\nReviews\n=======\n`, /makes that text a heading/],
+  ['an underlined heading with dashes', (b) => `${b}\nReviews\n--\n`, /makes that text a heading/],
+  ['an underlined heading over two lines', (b) => `${b}\nSee the\nReviews\n===\n`, /makes that text a heading/],
+  ['an HTML heading', (b) => `${b}\n<h2>Reviews</h2>\n`, /HTML is not allowed/],
   ['a carriage return alone', (b) => b.replace('Words.', 'Words.\rMore.'), /carriage return/],
   ['an HTML block above the heading', (b) => b.replace('\n## Reviews\n\n### Round 1', '\n<div>\n## Reviews\n\n### Round 1'), /"## Reviews" comes after a blank line/],
-  ['a pre block that runs past blank lines', (b) => b.replace('Words.', '<pre>\nWords.'), /a <pre> block/],
-  ['a comment GitHub may read differently', (b) => b.replace('Words.', 'Words <!--> x -->.'), /write an HTML comment as/],
-  ['a comment marker on a line with code', (b) => b.replace('Words.', '`<!--` Words.'), /comment marker on a line with code/],
+  ['a pre block that runs past blank lines', (b) => b.replace('Words.', '<pre>\nWords.'), /HTML is not allowed/],
+  ['a processing instruction', (b) => b.replace('Words.', '<?x\nWords.'), /HTML is not allowed/],
+  ['a CDATA block', (b) => b.replace('Words.', '<![CDATA[\nWords.'), /HTML is not allowed/],
+  ['a declaration', (b) => b.replace('Words.', '<!X\nWords.'), /HTML is not allowed/],
+  ['a comment inside a line', (b) => b.replace('Words.', 'Words <!-- x -->.'), /an HTML comment goes on lines of its own/],
+  ['a comment inside a line that never closes', (b) => b.replace('Words.', 'Words <!-- x'), /an HTML comment goes on lines of its own/],
+  ['a comment beside code', (b) => b.replace('Words.', 'Words `x` <!-- y -->.'), /an HTML comment goes on lines of its own/],
+  ['a comment opened at the end of a row', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later | - | filed #12 | - | - | <!--'), /an HTML comment goes on lines of its own/],
+  ['a comment ended early with --!>', (b) => b.replace('Words.', 'Words.\n\n<!-- a --!> b -->'), /write an HTML comment as/],
+  ['a comment GitHub may read differently', (b) => b.replace('Words.', 'Words.\n\n<!--> x -->'), /write an HTML comment as/],
+  ['a comment not after a blank line', (b) => b.replace('Words.', 'Words.\n<!-- x -->'), /an HTML comment starts after a blank line/],
+  ['text after a comment', (b) => b.replace('Words.', 'Words.\n\n<!-- x --> shown'), /text after "-->"/],
+  ['a comment that is never closed', (b) => `${b}\n<!-- x\n`, /never closed/],
+  ['a fence in a list item', (b) => b.replace('Words.', '- Words.\n  ```'), /a code fence starts in the first column/],
+  ['HTML between backticks in two cells', (b) => b.replace('| Later |', '| `Later | <b>x</b> | y` |'), /HTML is not allowed/],
   ['a row without pipes still in the table', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later | - | filed #12 | - | - |\n4 | must-fix | Hidden | - | open | - | -'), /every line of a table starts and ends with "\|"/],
   ['a separator with too few cells', (b) => b.replace('|---|---|---|---|---|---|---|', '|---|---|---|---|---|---|'), /the separator row has 6 cells and the header 7/],
   ['a row with too few cells', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later |'), /the header has 7 cells and this row 3/],
-  ['a table glued to prose', (b) => b.replace('Prose here is allowed, and <!-- a comment --> is hidden.\n\n', 'Prose.\n'), /a table starts after a blank line or a heading/],
+  ['a table glued to prose', (b) => b.replace('Prose here is allowed.\n\n<!-- A comment on lines of its own\nis hidden. -->\n\n', 'Prose.\n'), /a table starts after a blank line or a heading/],
   ['HTML in the section', (b) => b.replace('Prose here is allowed', '<details>Prose here is allowed'), /HTML is not allowed/],
   ['HTML in a row', (b) => b.replace('| Later |', '| Later <b>x</b> |'), /HTML is not allowed/],
   ['an indented line, which is code', (b) => b.replace('Prose here is allowed', '    Prose here is allowed'), /not a round heading, table/],
@@ -220,7 +241,7 @@ const RENDER_CASES = [
   ['a backtick line that is not a fence', (b) => b.replace('Prose here is allowed', '```a`b'), /not a round heading, table/],
   ['prose with a pipe', (b) => b.replace('Prose here is allowed', 'Prose | here'), /not a round heading, table/],
   ['a quote', (b) => b.replace('Prose here is allowed', '> Prose here'), /not a round heading, table/],
-  ['a rule under prose', (b) => b.replace('Prose here is allowed, and <!-- a comment --> is hidden.', 'Prose\n---'), /not a round heading, table/],
+  ['a rule under prose', (b) => b.replace('Prose here is allowed.', 'Prose\n---'), /not a round heading, table/],
 ];
 
 test('Reviews record: anything GitHub could render differently from how the check reads it fails', async () => {
@@ -232,6 +253,8 @@ test('Reviews record: anything GitHub could render differently from how the chec
   }
   assert.deepEqual(checkDescription(GOOD), [], 'the good description has no rendering problem');
   assert.deepEqual(checkDescription('<!-- a -->\n## Reviews\n'), [], 'a comment line is a blank line before the heading');
+  assert.deepEqual(checkDescription('Use `<b>` and `<!--`, <https://example.com/a> and <me@example.com>.\n'), [], 'code and autolinks are not HTML');
+  assert.deepEqual(checkDescription('Not \\<b> HTML.\n'), [], 'an escaped < is not HTML');
   assert.equal(extractReviews('```a`b\n## Reviews\n').count, 1, 'a backtick line with a backtick in its info string opens no fence');
 });
 
@@ -438,28 +461,36 @@ test('Reviews record: test names are matched as test definitions, not anywhere i
   assert.ok(definesTest('a.test.mjs', "test('it works (twice)', () => {})", 'it works (twice)'));
   assert.ok(definesTest('a.test.mjs', 'it(`backticks`, () => {})', 'backticks'));
   assert.ok(!definesTest('a.test.mjs', "// it works\ntest('it works too', () => {})", 'it works'));
+  assert.ok(!definesTest('a.rs', '// #[test]\n// fn the_test() {}', 'the_test'), 'a commented-out Rust test is not a test');
+  assert.ok(!definesTest('a.rs', '/* #[test]\nfn the_test() {} /* nested */ */', 'the_test'), 'nor one in a block comment');
+  assert.ok(!definesTest('a.rs', 'let s = "#[test]"; fn the_test() {}', 'the_test'), 'nor an attribute inside a string');
+  assert.ok(definesTest('a.rs', "let q = '\"';\n#[test]\nfn the_test() {}", 'the_test'), 'a quote character does not open a string');
+  assert.ok(!definesTest('a.test.mjs', "// test('it works', () => {})", 'it works'), 'a commented-out script test is not a test');
+  assert.ok(!definesTest('a.test.mjs', "/*\ntest('it works', () => {})\n*/", 'it works'));
+  assert.ok(definesTest('a.test.mjs', "const u = 'http://x';\ntest('it works', () => {})", 'it works'), 'a // inside a string is not a comment');
   assert.ok(!definesTest('notes.md', 'some name', 'some name'), 'only test files hold tests');
 });
 
 test('Reviews record: the snapshot comes from the event, hashes exactly, and cannot be closed by the text', () => {
-  const section = extractReviews(GOOD).text;
-  const { sha256, fence } = snapshot(section);
+  const { text: section, raw } = extractReviews(GOOD);
+  const { sha256, fence } = snapshot(raw);
   const hash = (t) => crypto.createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex');
-  assert.equal(sha256, hash(section));
+  assert.equal(sha256, hash(raw));
   assert.equal(fence, '```', 'one backtick longer than the longest run in the text, and at least three');
   assert.equal(snapshot('a ```` b').fence, '`````');
   const before = GOOD.replace('No findings.', 'No findings at all.');
   const out = snapshotEvent({ action: 'edited', pull_request: { number: 7, body: GOOD, head: { sha: C3 } }, changes: { body: { from: before } } });
   assert.ok(out.includes(`Description SHA-256: \`${hash(GOOD)}\``));
-  assert.ok(out.includes(`Reviews section SHA-256: \`${sha256}\``));
-  assert.ok(out.includes(`${fence}text\n${section.slice(0, -1)}\n${fence}`), 'the snapshot holds the section text');
-  assert.ok(out.includes(`replaced a description with SHA-256 \`${hash(before)}\`, whose Reviews section had SHA-256 \`${hash(extractReviews(before).text)}\``));
+  assert.ok(out.includes(`Reviews section SHA-256: \`${sha256}\` as written, \`${hash(section)}\` as checked`));
+  assert.ok(out.includes(`${fence}text\n${raw.slice(0, -1)}\n${fence}`), 'the snapshot holds the section as written, comments included');
+  assert.ok(raw.includes('<!-- A comment'));
+  assert.ok(out.includes(`replaced a description with SHA-256 \`${hash(before)}\`, whose Reviews section had SHA-256 \`${hash(extractReviews(before).raw)}\``));
   assert.match(snapshotEvent({ action: 'opened', pull_request: { number: 7, body: null, head: { sha: 'x; y' } } }), /has no `## Reviews` section/);
   assert.ok(!snapshotEvent({ action: 'opened\n::error::x', pull_request: { number: 7, body: '', head: { sha: C3 } } }).includes('::error'), 'event fields are cleaned');
 
   const rep = report({ pr, section, problems: ['a `` problem ```` here'], notes: [] });
   assert.match(rep, /FAIL: 1 problem/);
-  assert.ok(rep.includes(`SHA-256 as checked: \`${sha256}\``));
+  assert.ok(rep.includes(`SHA-256 as checked: \`${hash(section)}\``));
   assert.ok(rep.includes('`````\n- a `` problem ```` here\n`````'), 'problems sit in a fence longer than anything in them');
   assert.match(report({ pr, section: null, problems: ['x'], notes: [] }), /has no `## Reviews` section/);
 });
@@ -525,7 +556,7 @@ test('Reviews record: the REST client only GETs, encodes every path part, reads 
 
 test('Reviews record: the workflow runs from the base branch with a read-only token and never runs pull request code', () => {
   const wf = fs.readFileSync('.github/workflows/verify-reviews.yml', 'utf8');
-  assert.match(wf, /^on:\r?\n.*\r?\n  pull_request_target:\r?\n    types: \[opened, edited, synchronize, reopened\]\r?$/m);
+  assert.match(wf, /^on:\r?\n(?: {2}#.*\r?\n)*  pull_request_target:\r?\n    branches: \[main\]\r?\n    types: \[opened, edited, synchronize, reopened\]\r?$/m);
   assert.doesNotMatch(wf, /^\s+pull_request:/m, "never the pull_request event, which runs the branch's own copy");
   const perms = wf.match(/^permissions:\r?\n((?: {2}.+\r?\n)+)/m)[1];
   for (const line of perms.trim().split(/\r?\n/)) assert.match(line.trim(), /^[a-z-]+: read$/, `read-only: ${line.trim()}`);
