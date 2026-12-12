@@ -591,7 +591,7 @@ impl LlmHandle {
                     return Err(llm_failed(endpoint, &format!("the model stopped answering for {} seconds partway through.", IDLE_LIMIT.as_secs())));
                 }
                 Err(_) => return Err(first_wait_error()),
-                Ok(Err(e)) => return Err(llm_failed(endpoint, &format!("the connection broke while the answer was arriving ({e})."))),
+                Ok(Err(e)) => return Err(llm_failed(endpoint, &format!("the connection broke while the answer was arriving ({}).", with_causes(&e)))),
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(bytes))) => bytes,
             };
@@ -889,7 +889,26 @@ fn send_failed(endpoint: &Endpoint, e: &reqwest::Error) -> AegisError {
     if e.is_timeout() {
         return llm_failed(endpoint, "connecting took longer than 10 seconds. Check that the server is reachable from this PC.");
     }
-    llm_failed(endpoint, &e.to_string())
+    llm_failed(endpoint, &with_causes(e))
+}
+
+/// An error followed by its causes ("error decoding response body: error
+/// reading a body from connection: end of file before message length
+/// reached"). reqwest's own text names only the kind of failure, and the
+/// cause is what tells the owner whether the server stopped, reset or sent a
+/// broken answer. A cause whose text is already shown is skipped.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let part = cause.to_string();
+        if !part.is_empty() && !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 /// A deliberately low estimate of characters per token, so requests err on
@@ -1040,7 +1059,7 @@ pub async fn list_models(client: &reqwest::Client, config: &LlmConfig) -> AegisR
     if !status.is_success() {
         return Err(llm_failed(&endpoint, &format!("HTTP {status}")));
     }
-    let value: Value = response.json().await.map_err(|e| llm_failed(&endpoint, &e.to_string()))?;
+    let value: Value = response.json().await.map_err(|e| llm_failed(&endpoint, &with_causes(&e)))?;
     Ok(value
         .get("data")
         .and_then(Value::as_array)
@@ -1422,6 +1441,66 @@ long</think>
         let mut thinking = timed(&base, 30);
         thinking.config.first_token_secs = 1;
         assert_eq!(thinking.complete("sys", json!({})).await.unwrap().text, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_breaks_off_names_why() {
+        // The server promises 10,000 bytes, sends one piece and closes. The
+        // message names the cause, not only reqwest's "error decoding
+        // response body".
+        let (base, _server) = crate::testing::mock_stream_head(
+            false,
+            "content-type: text/event-stream\r\ncontent-length: 10000\r\nconnection: close\r\n",
+            vec![at(0, "data: {\"choices\":[{\"delta\":{\"content\":\"Disk \"}}]}\n\n")],
+        )
+        .await;
+        let err = timed(&base, 30).complete("sys", json!({})).await.unwrap_err();
+        assert!(err.message.contains("the connection broke while the answer was arriving (error decoding response body: "), "{}", err.message);
+        assert!(err.message.contains("end of file before message length reached"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn every_other_reqwest_error_names_its_cause() {
+        // The other two places that show a reqwest error: a request that
+        // failed for a reason other than connecting (`send_failed`'s last
+        // branch) and a model list whose body broke off. Each names the
+        // cause, not only reqwest's kind of failure.
+        let config = |base: String| LlmConfig { base_url: base, model: "m".into(), ..LlmConfig::default() };
+        let hung_up = crate::testing::mock_hang_up().await;
+        let broken = crate::testing::mock_stream_head(
+            false,
+            "content-type: application/json\r\ncontent-length: 10000\r\nconnection: close\r\n",
+            vec![at(0, "{\"data\":[")],
+        )
+        .await
+        .0;
+        for (base, kind, cause) in [
+            (hung_up, "error sending request", "connection closed before message completed"),
+            (broken, "error decoding response body", "end of file before message length reached"),
+        ] {
+            let err = list_models(&http_client(), &config(base)).await.unwrap_err();
+            assert!(err.message.contains(kind), "{}", err.message);
+            assert!(err.message.contains(cause), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn with_causes_joins_the_chain_and_skips_repeats() {
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|l| l as _)
+            }
+        }
+        let chain = Layer("error decoding response body", Some(Box::new(Layer("connection reset", Some(Box::new(Layer("connection reset", Some(Box::new(Layer("", None))))))))));
+        assert_eq!(with_causes(&chain), "error decoding response body: connection reset");
+        assert_eq!(with_causes(&Layer("alone", None)), "alone");
     }
 
     #[tokio::test]
