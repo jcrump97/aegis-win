@@ -1,0 +1,70 @@
+name: AegisWin Reviews Record Check
+
+# Checks the pull request description's Reviews section against GitHub itself
+# (scripts/verify-reviews.mjs, format in documentation/REVIEWS_RECORD.md).
+#
+# pull_request_target runs this file and the script as they are on the base branch, so a pull request
+# cannot change the rules it is checked by. Each job checks out the base commit only and never fetches,
+# builds or runs the pull request's code: the script reads the description and title from the event
+# file and the rest through the REST API. The token is read-only. The description is untrusted text and
+# never reaches a run line through an expression.
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+  checks: read
+
+on:
+  # Only pull requests into main: ci.yml, which a record cites, runs only on those, and GitHub may run
+  # pull_request_target from the default branch's copy of this file whatever the base.
+  pull_request_target:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  # Every event gets its own snapshot of the section (SHA-256 and text) in its job summary. This job has
+  # no concurrency group, so a newer edit never cancels it, and it makes no API call.
+  snapshot-reviews:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the base commit (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Snapshot the Reviews section
+        run: node scripts/verify-reviews.mjs --snapshot
+
+  verify-reviews:
+    runs-on: ubuntu-latest
+    # The check waits for the head's other CI to finish, so it can say whether it is green.
+    timeout-minutes: 75
+    # A newer edit or push replaces an older run, so the check shown is always for the newest description.
+    concurrency:
+      group: verify-reviews-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout the base commit (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Verify the Reviews record against GitHub
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REVIEWS_CI_WAIT_MINUTES: '60'
+        run: node scripts/verify-reviews.mjs

@@ -13,6 +13,7 @@
 - [ ] A `(fix)` commit has a test that fails without the fix.
 - [ ] The PIN is not logged, serialized, sent to an LLM, or returned over MCP or `invoke`.
 - [ ] Reviewed by a person or a fresh AI session that did not write it (`/review-pr <number>` in Claude Code).
+- [ ] Each review round is recorded in a `## Reviews` section in the format of `documentation/REVIEWS_RECORD.md`, and the `verify-reviews` check passes.
 - [ ] No AI attribution in the commits or in this description.
 
 ## Found and not fixed here
