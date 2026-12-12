@@ -6,8 +6,8 @@
 
 ## Checklist (AGENTS.md §2 and §3)
 
-- [ ] `npm run ci` passes, and every commit adds or updates a test.
-- [ ] `documentation/AUDIT_LEDGER.md` has a row for each commit, and the specs in `documentation/` match the code.
+- [ ] `npm run ci` passes, and every commit adds or updates a test (a Dependabot update needs no new test: AGENTS.md §2).
+- [ ] `documentation/AUDIT_LEDGER.md` has a row for each commit, and the specs in `documentation/` match the code (a Dependabot update needs no row of its own: AGENTS.md §2).
 - [ ] **Caller audit:** no existing function gained a side effect, or every caller is listed below and wants it.
 - [ ] **Two actors:** if both the app and an MCP agent can reach this, a test has them act in sequence.
 - [ ] A `(fix)` commit has a test that fails without the fix.
