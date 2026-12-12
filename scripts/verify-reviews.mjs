@@ -64,11 +64,11 @@ const fenceCloses = (line, fence) => {
 const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
 const COMMENT_START = /^<!--/;
 const COMMENT_MARKS = /<!--|-->|--!>/;
-const QUOTE_LINE = /^[ \t]{0,3}>/;
-const QUOTE_MARKS = /^(?:[ \t]{0,3}>[ \t]?)+/;
-const LIST_ITEM = /^[ \t]{0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
+const EMPTY_QUOTE = /^(?: {0,3}>[ \t]?)+[ \t]*$/;
+const THEMATIC = /^ {0,3}([*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const LIST_ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
 /** A list item that can interrupt a paragraph: a bullet with text, or an item numbered 1 with text. */
-const INTERRUPTS = /^[ \t]{0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
+const INTERRUPTS = /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
 
 /** A line's text outside code spans, read as GitHub reads it: a backslash escapes the next character. */
 /**
@@ -197,27 +197,32 @@ export function scanDescription(body) {
     lines.push({ text: raw, raw, fenced: false, comment: false });
   });
   if (inComment) problems.push('an HTML comment is never closed with "-->", so GitHub hides the rest of the description');
-  // A code span can run onto the next line of its paragraph, so a paragraph is also read as a whole.
+  // A code span can run onto the next line of its paragraph, and where GitHub starts a new paragraph
+  // (at a list item or a quote line, say) decides which backticks pair up. That choice matters only
+  // after a line whose backticks do not all pair up on the line itself: a line whose backticks all pair
+  // reads the same however the lines around it are grouped, so each such line was already read alone
+  // above. So within a block of lines that nothing but a blank line, fence, comment, heading, thematic
+  // break or table ends, a line that leaves a backtick open may not be followed, on it or after it, by
+  // "<" or a comment mark. This refuses some descriptions GitHub would show as written, never the
+  // other way round.
   let start = -1;
   const flush = (end) => {
     if (start < 0) return;
-    const para = lines.slice(start, end).map((l) => l.text.replace(QUOTE_MARKS, '')).join('\n');
-    const one = lines.slice(start, end).some((l) => COMMENT_MARKS.test(outsideCode(l.text)) || hasHtml(l.text));
-    if (!one && (COMMENT_MARKS.test(outsideCode(para)) || htmlIn(para))) problems.push(`description lines ${start + 1}-${end}: HTML outside code once a code span that runs across lines is read as GitHub reads it`);
+    const part = lines.slice(start, end);
+    const open = part.findIndex((l) => outsideCode(l.text).includes('`'));
+    if (part.length > 1 && open >= 0 && part.slice(open).some((l) => /<|-->|--!>/.test(l.text))) {
+      problems.push(`description lines ${start + 1}-${end}: line ${start + open + 1} leaves a backtick open, so a code span may run on to the next lines, and GitHub may pair the backticks of these lines differently from how they read; with "<" or a comment mark after it, close each code span on its own line (or escape the backtick) or put a blank line after line ${start + open + 1}`);
+    }
     start = -1;
   };
+  let table = false;
   lines.forEach((l, k) => {
-    const breaks = l.fenced || l.comment || isBlank(l.text) || l.text.startsWith('|') || atx(l.text);
-    // A new paragraph starts, so a code span does not run into it, where GitHub starts one: at a quote
-    // line under a line that is not one (lines of one quote, and lazy lines after it, stay one
-    // paragraph), and at a list item, but under plain text only a bullet with text or an item
-    // numbered 1 with text, since an empty item or "2." cannot interrupt a paragraph.
-    const prev = start >= 0 ? lines[k - 1].text : '';
-    const starts = !breaks && start >= 0 && (
-      (QUOTE_LINE.test(l.text) && !QUOTE_LINE.test(prev)) ||
-      (LIST_ITEM.test(l.text) && (LIST_ITEM.test(lines[start].text) || INTERRUPTS.test(l.text))));
-    if (breaks || starts) flush(k);
-    if (starts || (!breaks && start < 0)) start = k;
+    const next = lines[k + 1];
+    const header = !table && /^ {0,3}\|/.test(l.text) && next && !next.fenced && !next.comment && isSeparator(splitRow(next.text)) && splitRow(next.text).length === splitRow(l.text).length;
+    table = (table && /^ {0,3}\|/.test(l.text)) || header;
+    const breaks = l.fenced || l.comment || isBlank(l.text) || EMPTY_QUOTE.test(l.text) || atx(l.text) || THEMATIC.test(l.text) || table;
+    if (breaks) flush(k);
+    else if (start < 0) start = k;
   });
   flush(lines.length);
   return { lines, problems };
@@ -252,7 +257,9 @@ export function checkDescription(body) {
     const h = atx(text.replace(/^(?:[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/, '').trimStart());
     if (h && !EXACT_HEADING.test(text) && mayReadAsReviews(h[2] ?? '')) problems.push(`${where}: only the record's own heading may name reviews, and it must be exactly "## Reviews" (found "${text.trim()}")`);
     if (EXACT_HEADING.test(text) && i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: "## Reviews" comes after a blank line`);
-    if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && i > 0 && !isBlank(lines[i - 1].text) && !lines[i - 1].fenced) {
+    // Markers and indentation go first here too: an underline in a quote or a nested list item makes a heading there.
+    const inner = (t) => t.replace(/^(?:[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/, '').trimStart();
+    if (/^(=+|-+)[ \t]*$/.test(inner(text)) && i > 0 && !isBlank(inner(lines[i - 1].text)) && !lines[i - 1].fenced && !lines[i - 1].comment) {
       problems.push(`${where}: a line of "${text.trim()[0]}" under text makes that text a heading; put a blank line above it`);
     }
   }

@@ -237,17 +237,24 @@ const RENDER_CASES = [
   ['a fence in a list item', (b) => b.replace('Words.', '- Words.\n  ```'), /a code fence starts in the first column/],
   ['a fence on a list marker line', (b) => b.replace('Words.', '- ```\n\nWords.'), /a code fence starts in the first column, on a line of its own/],
   ['a comment indented into a list item', (b) => b.replace('Words.', '- Words.\n\n  <!-- x -->'), /an HTML comment starts in the first column/],
-  ['HTML after a code span that runs across lines', (b) => b.replace('Words.', 'Uses the `foo\n` helper <details> and `bar`.'), /HTML outside code once a code span that runs across lines/],
+  ['HTML after a code span that runs across lines', (b) => b.replace('Words.', 'Uses the `foo\n` helper <details> and `bar`.'), /leaves a backtick open/],
   ['a heading inside a list item', (b) => `${b}\n- ## Reviews\n`, /must be exactly "## Reviews"/],
   ['a heading inside a quote', (b) => `${b}\n> ## Reviews\n`, /must be exactly "## Reviews"/],
   ['a heading inside a quote with no space', (b) => `${b}\n>## Reviews\n`, /must be exactly "## Reviews"/],
   ['a heading with a combining joiner', (b) => `${b}\n## Rev\u034fiews\n`, /must be exactly "## Reviews"/],
   ['a heading with a variation selector', (b) => `${b}\n## Reviews\ufe0f\n`, /must be exactly "## Reviews"/],
-  ['HTML after a code span that runs from a list item into the next', (b) => b.replace('Words.', 'x `\n- a `\nb ` <details open><summary>s</summary> `'), /HTML outside code once a code span that runs across lines/],
-  ['HTML after a code span that runs across the lines of a quote', (b) => b.replace('Words.', '> x `\n> `<b>` y'), /HTML outside code once a code span that runs across lines/],
-  ['HTML after a code span that runs into an item numbered 2', (b) => b.replace('Words.', 'x `\n2. `<b>` y'), /HTML outside code once a code span that runs across lines/],
-  ['HTML after a code span that runs into an empty item', (b) => b.replace('Words.', 'x `\n*\n`<b>` y'), /HTML outside code once a code span that runs across lines/],
+  ['HTML after a code span that runs from a list item into the next', (b) => b.replace('Words.', 'x `\n- a `\nb ` <details open><summary>s</summary> `'), /leaves a backtick open/],
+  ['HTML after a code span that runs across the lines of a quote', (b) => b.replace('Words.', '> x `\n> `<b>` y'), /leaves a backtick open/],
+  ['HTML after a code span that runs into an item numbered 2', (b) => b.replace('Words.', 'x `\n2. `<b>` y'), /leaves a backtick open/],
+  ['HTML after a code span that runs into an empty item', (b) => b.replace('Words.', 'x `\n*\n`<b>` y'), /leaves a backtick open/],
   ['a heading in a nested list item', (b) => `${b}\n- a\n  - b\n\n    ## Reviews\n`, /must be exactly "## Reviews"/],
+  ['HTML after a code span that runs across a lazy line into the quote', (b) => b.replace('Words.', '> a `\nb\n> `<b>` y'), /leaves a backtick open/],
+  ['HTML after a code span that runs into a tab-indented item', (b) => b.replace('Words.', 'x `\n\t- `<b>` y'), /leaves a backtick open/],
+  ['HTML after a code span that runs into an item numbered 2 inside an item', (b) => b.replace('Words.', '- a `\n  2. `<b>` y'), /leaves a backtick open/],
+  ['HTML after a code span that runs into a pipe line that is not a table', (b) => b.replace('Words.', 'x `\n| `<b>` y'), /leaves a backtick open/],
+  ['HTML after a code span that runs into what is not a table, its separator being short', (b) => b.replace('Words.', 'x `\n| a | `<b>` |\n|---|'), /leaves a backtick open/],
+  ['an underlined heading in a quote', (b) => `${b}\n> Reviews\n> ---\n`, /makes that text a heading/],
+  ['an underlined heading in a nested list item', (b) => `${b}\n- a\n  - b\n\n    Reviews\n    -------\n`, /makes that text a heading/],
   ['"No findings." glued to prose', (b) => b.replace('No findings.', 'Clean.\nNo findings.'), /"No findings\." stands alone/],
   ['"Open issues:" glued to a list', (b) => b.replace('Open issues: #12', '- a\nOpen issues: #12'), /"Open issues: #12" stands alone/],
   ['a round heading inside a list item in the section', (b) => b.replace('No findings.', 'No findings.\n\n- ### Round 3'), /not a round heading, table/],
@@ -259,7 +266,7 @@ const RENDER_CASES = [
   ['a table glued to prose', (b) => b.replace('Prose here is allowed.\n\n<!-- A comment on lines of its own\nis hidden. -->\n\n', 'Prose.\n'), /a table starts after a blank line or a heading/],
   ['HTML in the section', (b) => b.replace('Prose here is allowed', '<details>Prose here is allowed'), /HTML is not allowed/],
   ['HTML in a row', (b) => b.replace('| Later |', '| Later <b>x</b> |'), /HTML is not allowed/],
-  ['a code span that runs from a list item into a paragraph', (b) => b.replace('Prose here is allowed.', '- a `\nb <b>x</b> `'), /HTML is not allowed|HTML outside code/],
+  ['a code span that runs from a list item into a paragraph', (b) => b.replace('Prose here is allowed.', '- a `\nb <b>x</b> `'), /HTML is not allowed|leaves a backtick open/],
   ['an indented line, which is code', (b) => b.replace('Prose here is allowed', '    Prose here is allowed'), /not a round heading, table/],
   ['a fence inside the section', (b) => b.replace('No findings.', '```\nNo findings.\n```'), /not a round heading, table/],
   ['a backtick line that is not a fence', (b) => b.replace('Prose here is allowed', '```a`b'), /not a round heading, table/],
@@ -280,9 +287,12 @@ test('Reviews record: anything GitHub could render differently from how the chec
   assert.deepEqual(checkDescription('Use `<b>` and `<!--`, <https://example.com/a> and <me@example.com>.\n'), [], 'code and autolinks are not HTML');
   assert.deepEqual(checkDescription('Not \\<b> HTML.\n'), [], 'an escaped < is not HTML');
   assert.deepEqual(checkDescription('## Preview\n\n- a list item\n'), [], 'a heading that only contains the letters is not refused');
-  assert.deepEqual(checkDescription('x `\n- `<b>` y\n'), [], 'a list item starts a new paragraph, so a backtick before it opens no span');
-  assert.deepEqual(checkDescription('1. a `\n2. `<b>` y\n'), [], 'a second item in a list starts a new paragraph');
-  assert.deepEqual(checkDescription('## ⚠\ufe0f Breaking changes\n\n## Cafe\u0301 notes\n'), [], 'an emoji with a variation selector or a combining accent does not make a heading name reviews');
+  assert.ok(checkDescription('x `\n- `<b>` y\n').length > 0, 'a code span left open runs on into a list item below it, which fails closed');
+  assert.deepEqual(checkDescription('x `\n\n- `<b>` y\n'), [], 'a blank line ends it');
+  assert.deepEqual(checkDescription('> x `\n>\n> `<b>` y\n'), [], 'so does a blank line inside a quote');
+  assert.deepEqual(checkDescription('x `\n***\n`<b>` y\n'), [], 'and a thematic break');
+  assert.deepEqual(checkDescription('x `\n\n| a |\n|---|\n| `<b>` |\n'), [], 'a table row reads its own code spans');
+  assert.deepEqual(checkDescription('## ⚠\ufe0f Breaking changes\n\n## Cafe\u0301 notes\n'), [], 'the line reader does not take an emoji with a variation selector, or a combining accent, as naming reviews (GitHub\'s rendering then refuses the accent as a letter outside plain ASCII)');
   assert.equal(extractReviews('```a`b\n## Reviews\n').count, 1, 'a backtick line with a backtick in its info string opens no fence');
 });
 
@@ -595,10 +605,12 @@ test('Reviews record: test names are matched as test definitions, not anywhere i
   definesTest('a.rs', `${'#[test]\n'.repeat(20000)}${'fn the_test(); '.repeat(20000)}`, 'the_test');
   assert.ok(Date.now() - started < 2000, 'a long file is read in linear time');
   started = Date.now();
-  const rising = Array.from({ length: 600 }, (_, n) => `${'`'.repeat(n + 1)} a `).join('');
+  const rising = Array.from({ length: 1500 }, (_, n) => `${'`'.repeat(n + 1)} a `).join('');
   checkDescription(rising);
-  checkRendered('<h2 dir="auto">Reviews</h2>', `## Reviews\n\n${rising}\n`);
-  assert.ok(Date.now() - started < 2000, 'unmatched backtick runs of rising length are read in linear time, in both readings');
+  assert.ok(Date.now() - started < 1500, 'unmatched backtick runs of rising length are read in linear time by the line reader');
+  started = Date.now();
+  checkRendered('<h2 dir="auto">Reviews</h2>', `## Reviews\n\n${rising.slice(0, 200000)}\n`);
+  assert.ok(Date.now() - started < 1500, 'and when the section is compared with GitHub\'s rendering');
   started = Date.now();
   const many = `${'`a` '.repeat(30000)}${'`'.repeat(3)} ${'x'.repeat(100000)}`;
   checkDescription(many);
