@@ -154,6 +154,13 @@ async fn read_request(sock: &mut TcpStream) -> String {
 /// it answers the Ollama check as Ollama; otherwise with 404. The join handle
 /// yields the raw answer request.
 pub async fn mock_stream(ollama: bool, pieces: Vec<(std::time::Duration, String)>) -> (String, JoinHandle<String>) {
+    mock_stream_head(ollama, "content-type: text/event-stream\r\nconnection: close\r\n", pieces).await
+}
+
+/// Like [`mock_stream`], with `headers` (each line ending in `\r\n`) after
+/// the status line, so a test can promise a body length or chunked encoding
+/// and then close the connection before keeping the promise.
+pub async fn mock_stream_head(ollama: bool, headers: &'static str, pieces: Vec<(std::time::Duration, String)>) -> (String, JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
     let handle = tokio::spawn(async move {
@@ -166,7 +173,7 @@ pub async fn mock_stream(ollama: bool, pieces: Vec<(std::time::Duration, String)
                 sock.write_all(resp.as_bytes()).await.unwrap();
                 continue;
             }
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await;
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\n{headers}\r\n").as_bytes()).await;
             for (delay, piece) in pieces {
                 tokio::time::sleep(delay).await;
                 if sock.write_all(piece.as_bytes()).await.is_err() {
@@ -178,6 +185,18 @@ pub async fn mock_stream(ollama: bool, pieces: Vec<(std::time::Duration, String)
         }
     });
     (base_url, handle)
+}
+
+/// Starts a server that reads one request in full and then closes the
+/// connection without answering, as a server that crashes mid-request does.
+pub async fn mock_hang_up() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_request(&mut sock).await;
+    });
+    base_url
 }
 
 pub fn llm_handle(base_url: &str, plugin_id: &str) -> LlmHandle {
