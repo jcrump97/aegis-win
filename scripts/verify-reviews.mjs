@@ -201,8 +201,8 @@ export function scanDescription(body) {
   // (at a list item or a quote line, say) decides which backticks pair up. That choice matters only
   // after a line whose backticks do not all pair up on the line itself: a line whose backticks all pair
   // reads the same however the lines around it are grouped, so each such line was already read alone
-  // above. So within a block of lines that nothing but a blank line, fence, comment, heading, thematic
-  // break or table ends, a line that leaves a backtick open may not be followed, on it or after it, by
+  // above. So within a block of lines that nothing but a blank line, fence, comment, heading or thematic
+  // break ends, a line that leaves a backtick open may not be followed, on it or after it, by
   // "<" or a comment mark. This refuses some descriptions GitHub would show as written, never the
   // other way round.
   let start = -1;
@@ -215,12 +215,10 @@ export function scanDescription(body) {
     }
     start = -1;
   };
-  let table = false;
   lines.forEach((l, k) => {
-    const next = lines[k + 1];
-    const header = !table && /^ {0,3}\|/.test(l.text) && next && !next.fenced && !next.comment && isSeparator(splitRow(next.text)) && splitRow(next.text).length === splitRow(l.text).length;
-    table = (table && /^ {0,3}\|/.test(l.text)) || header;
-    const breaks = l.fenced || l.comment || isBlank(l.text) || EMPTY_QUOTE.test(l.text) || atx(l.text) || THEMATIC.test(l.text) || table;
+    // A table does not end a block here: whether GitHub starts one depends on how it splits the cells
+    // and on whether the line above is lazy text of a list item or quote, so its lines are read on.
+    const breaks = l.fenced || l.comment || isBlank(l.text) || EMPTY_QUOTE.test(l.text) || atx(l.text) || THEMATIC.test(l.text);
     if (breaks) flush(k);
     else if (start < 0) start = k;
   });
@@ -494,7 +492,7 @@ export function checkRendered(html, section) {
     walk(b.node, (d, depth) => {
       if (depth === 0) return;
       if (HEADING.test(d.tag)) problems.push(`GitHub shows a heading inside a ${b.kind} in the Reviews section`);
-      else if (!INLINE.has(d.tag) && !TABLE_PARTS.has(d.tag) && !['li', 'p', 'input'].includes(d.tag)) problems.push(`GitHub shows <${d.tag}> in the Reviews section; only headings, tables, paragraphs and lists are allowed there`);
+      else if (!INLINE.has(d.tag) && !TABLE_PARTS.has(d.tag) && !['li', 'p', 'input'].includes(d.tag)) problems.push(`GitHub shows <${d.tag}> in the Reviews section; only headings, tables, paragraphs and lists one level deep are allowed there`);
     });
   }
   const read = readBlocks(section);
