@@ -59,5 +59,6 @@ Only the maintainer can send a bug-fix finding to an issue instead: say in the c
 
 - **A security problem someone could exploit** is not posted in public. Tell the user in this session and let them decide how to handle it.
 - Write no AI attribution into comments or issues.
+- When the PR description carries a `## Reviews` section, write each round in the format of `documentation/REVIEWS_RECORD.md` (a `Field | Value` table with Reviewer, Date, Commits and CI, then a findings table or `No findings.`, and one closing `Open issues:` line). The `verify-reviews` CI check reads it against GitHub, so cite only commits, tests, runs, lines and issues you saw.
 
 Finish with a short report: whether this is a bug-fix or a standard PR, the verdict (ready to merge, or what must change first), the findings in order of severity, and the numbers of the comment and issues you created. If you found nothing, say what you checked.
