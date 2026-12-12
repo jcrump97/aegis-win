@@ -64,6 +64,11 @@ const fenceCloses = (line, fence) => {
 const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
 const COMMENT_START = /^<!--/;
 const COMMENT_MARKS = /<!--|-->|--!>/;
+const QUOTE_LINE = /^[ \t]{0,3}>/;
+const QUOTE_MARKS = /^(?:[ \t]{0,3}>[ \t]?)+/;
+const LIST_ITEM = /^[ \t]{0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
+/** A list item that can interrupt a paragraph: a bullet with text, or an item numbered 1 with text. */
+const INTERRUPTS = /^[ \t]{0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+\S/;
 
 /** A line's text outside code spans, read as GitHub reads it: a backslash escapes the next character. */
 /**
@@ -196,15 +201,21 @@ export function scanDescription(body) {
   let start = -1;
   const flush = (end) => {
     if (start < 0) return;
-    const para = lines.slice(start, end).map((l) => l.text).join('\n');
+    const para = lines.slice(start, end).map((l) => l.text.replace(QUOTE_MARKS, '')).join('\n');
     const one = lines.slice(start, end).some((l) => COMMENT_MARKS.test(outsideCode(l.text)) || hasHtml(l.text));
     if (!one && (COMMENT_MARKS.test(outsideCode(para)) || htmlIn(para))) problems.push(`description lines ${start + 1}-${end}: HTML outside code once a code span that runs across lines is read as GitHub reads it`);
     start = -1;
   };
   lines.forEach((l, k) => {
     const breaks = l.fenced || l.comment || isBlank(l.text) || l.text.startsWith('|') || atx(l.text);
-    // A list item or a quote line starts a new paragraph, so a code span does not run into it.
-    const starts = !breaks && /^[ \t]{0,3}(?:(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)|>)/.test(l.text);
+    // A new paragraph starts, so a code span does not run into it, where GitHub starts one: at a quote
+    // line under a line that is not one (lines of one quote, and lazy lines after it, stay one
+    // paragraph), and at a list item, but under plain text only a bullet with text or an item
+    // numbered 1 with text, since an empty item or "2." cannot interrupt a paragraph.
+    const prev = start >= 0 ? lines[k - 1].text : '';
+    const starts = !breaks && start >= 0 && (
+      (QUOTE_LINE.test(l.text) && !QUOTE_LINE.test(prev)) ||
+      (LIST_ITEM.test(l.text) && (LIST_ITEM.test(lines[start].text) || INTERRUPTS.test(l.text))));
     if (breaks || starts) flush(k);
     if (starts || (!breaks && start < 0)) start = k;
   });
@@ -218,8 +229,12 @@ export const stripComments = (body) => scanDescription(body).lines.map((l) => l.
 const atx = (line) => line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/);
 const EXACT_HEADING = /^## Reviews[ \t]*$/;
 /** Text that could pass for "Reviews" to a reader: the word anywhere, invisible characters, or a word mixing Latin with another script. */
-const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}\p{M}]/u;
-const mayReadAsReviews = (text) => /\breview/i.test(text) || INVISIBLE.test(text) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(text);
+const INVISIBLE_ALL = /[\p{Cf}\p{Default_Ignorable_Code_Point}\p{M}]/gu;
+const mayReadAsReviews = (text) => {
+  // Read as a reader sees it: compatibility forms folded, invisible, combining and variation characters dropped.
+  const shown = text.normalize('NFKC').replace(INVISIBLE_ALL, '');
+  return /\breview/i.test(shown) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(shown);
+};
 
 /**
  * Problems with the description as a whole: everything scanDescription finds, any heading that could
@@ -233,7 +248,8 @@ export function checkDescription(body) {
     const { text, fenced, comment } = lines[i];
     if (fenced || comment) continue;
     const where = `description line ${i + 1}`;
-    const h = atx(text.replace(/^(?:[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/, ''));
+    // Markers and indentation go first: a heading in a nested list item or a quote is still shown as one.
+    const h = atx(text.replace(/^(?:[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/, '').trimStart());
     if (h && !EXACT_HEADING.test(text) && mayReadAsReviews(h[2] ?? '')) problems.push(`${where}: only the record's own heading may name reviews, and it must be exactly "## Reviews" (found "${text.trim()}")`);
     if (EXACT_HEADING.test(text) && i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: "## Reviews" comes after a blank line`);
     if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && i > 0 && !isBlank(lines[i - 1].text) && !lines[i - 1].fenced) {
@@ -378,7 +394,7 @@ const walk = (node, visit, depth = 0) => {
 };
 
 /** Heading text reduced to what a reader takes in: compatibility forms folded, invisible characters gone. */
-const readable = (text) => text.normalize('NFKC').replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\p{M}]/gu, '').replace(/\s+/g, ' ').trim();
+const readable = (text) => text.normalize('NFKC').replace(INVISIBLE_ALL, '').replace(/\s+/g, ' ').trim();
 const INLINE = new Set(['a', 'b', 'br', 'code', 'del', 'em', 'g-emoji', 'i', 'kbd', 's', 'span', 'strong', 'sub', 'sup', 'tt']);
 const TABLE_PARTS = new Set(['table', 'thead', 'tbody', 'tr', 'th', 'td']);
 
@@ -412,9 +428,8 @@ function readBlocks(section) {
       continue;
     }
     const group = [];
-    const listStart = (t) => /^([-+*]|\d{1,9}[.)])([ \t]|$)/.test(t);
-    // A paragraph ends where a list starts; a list or table runs to the blank line.
-    while (i < lines.length && !isBlank(lines[i]) && !atx(lines[i]) && !(group.length > 0 && !group[0].startsWith('|') && !listStart(group[0]) && listStart(lines[i]))) group.push(lines[i++]);
+    // A paragraph ends where a list that can interrupt it starts; a list or table runs to the blank line.
+    while (i < lines.length && !isBlank(lines[i]) && !atx(lines[i]) && !(group.length > 0 && !group[0].startsWith('|') && !LIST_ITEM.test(group[0]) && INTERRUPTS.test(lines[i]))) group.push(lines[i++]);
     if (group[0].startsWith('|')) {
       blocks.push({ kind: 'table', rows: group.filter((_, k) => k !== 1).map((r) => splitRow(r).map(plainText)), line });
     } else if (/^([-+*]|\d{1,9}[.)])([ \t]|$)/.test(group[0])) {

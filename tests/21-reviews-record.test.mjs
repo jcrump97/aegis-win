@@ -244,6 +244,10 @@ const RENDER_CASES = [
   ['a heading with a combining joiner', (b) => `${b}\n## Rev\u034fiews\n`, /must be exactly "## Reviews"/],
   ['a heading with a variation selector', (b) => `${b}\n## Reviews\ufe0f\n`, /must be exactly "## Reviews"/],
   ['HTML after a code span that runs from a list item into the next', (b) => b.replace('Words.', 'x `\n- a `\nb ` <details open><summary>s</summary> `'), /HTML outside code once a code span that runs across lines/],
+  ['HTML after a code span that runs across the lines of a quote', (b) => b.replace('Words.', '> x `\n> `<b>` y'), /HTML outside code once a code span that runs across lines/],
+  ['HTML after a code span that runs into an item numbered 2', (b) => b.replace('Words.', 'x `\n2. `<b>` y'), /HTML outside code once a code span that runs across lines/],
+  ['HTML after a code span that runs into an empty item', (b) => b.replace('Words.', 'x `\n*\n`<b>` y'), /HTML outside code once a code span that runs across lines/],
+  ['a heading in a nested list item', (b) => `${b}\n- a\n  - b\n\n    ## Reviews\n`, /must be exactly "## Reviews"/],
   ['"No findings." glued to prose', (b) => b.replace('No findings.', 'Clean.\nNo findings.'), /"No findings\." stands alone/],
   ['"Open issues:" glued to a list', (b) => b.replace('Open issues: #12', '- a\nOpen issues: #12'), /"Open issues: #12" stands alone/],
   ['a round heading inside a list item in the section', (b) => b.replace('No findings.', 'No findings.\n\n- ### Round 3'), /not a round heading, table/],
@@ -277,6 +281,8 @@ test('Reviews record: anything GitHub could render differently from how the chec
   assert.deepEqual(checkDescription('Not \\<b> HTML.\n'), [], 'an escaped < is not HTML');
   assert.deepEqual(checkDescription('## Preview\n\n- a list item\n'), [], 'a heading that only contains the letters is not refused');
   assert.deepEqual(checkDescription('x `\n- `<b>` y\n'), [], 'a list item starts a new paragraph, so a backtick before it opens no span');
+  assert.deepEqual(checkDescription('1. a `\n2. `<b>` y\n'), [], 'a second item in a list starts a new paragraph');
+  assert.deepEqual(checkDescription('## ⚠\ufe0f Breaking changes\n\n## Cafe\u0301 notes\n'), [], 'an emoji with a variation selector or a combining accent does not make a heading name reviews');
   assert.equal(extractReviews('```a`b\n## Reviews\n').count, 1, 'a backtick line with a backtick in its info string opens no fence');
 });
 
@@ -392,6 +398,7 @@ test("Reviews record: GitHub's own rendering must show the same record the check
   assert.deepEqual(result.problems, [], 'the rendering of the good record matches it');
   result = await run(GOOD_HTML, GOOD.replace(/\n/g, '\r\n'));
   assert.deepEqual(result.problems, [], 'line endings do not count as a change');
+  assert.deepEqual(checkRendered('<h2 dir="auto">Reviews</h2><h3 dir="auto">Round 1</h3><p dir="auto">Prose here.\n2. item</p>', '## Reviews\n\n### Round 1\n\nProse here.\n2. item\n'), [], 'an item numbered 2 under prose stays in the paragraph, as on GitHub');
   for (const [name, edit, expected] of SHOWN_CASES) {
     const html = edit(GOOD_HTML);
     assert.notEqual(html, GOOD_HTML, `${name}: the edit applies`);
@@ -587,6 +594,11 @@ test('Reviews record: test names are matched as test definitions, not anywhere i
   let started = Date.now();
   definesTest('a.rs', `${'#[test]\n'.repeat(20000)}${'fn the_test(); '.repeat(20000)}`, 'the_test');
   assert.ok(Date.now() - started < 2000, 'a long file is read in linear time');
+  started = Date.now();
+  const rising = Array.from({ length: 600 }, (_, n) => `${'`'.repeat(n + 1)} a `).join('');
+  checkDescription(rising);
+  checkRendered('<h2 dir="auto">Reviews</h2>', `## Reviews\n\n${rising}\n`);
+  assert.ok(Date.now() - started < 2000, 'unmatched backtick runs of rising length are read in linear time, in both readings');
   started = Date.now();
   const many = `${'`a` '.repeat(30000)}${'`'.repeat(3)} ${'x'.repeat(100000)}`;
   checkDescription(many);
