@@ -62,7 +62,7 @@ const fenceCloses = (line, fence) => {
   return Boolean(m && m[1][0] === fence[0] && m[1].length >= fence.length);
 };
 const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
-const COMMENT_START = /^ {0,3}<!--/;
+const COMMENT_START = /^<!--/;
 const COMMENT_MARKS = /<!--|-->|--!>/;
 
 /** A line's text outside code spans, read as GitHub reads it: a backslash escapes the next character. */
@@ -110,7 +110,17 @@ export function outsideCode(line) {
 }
 
 const AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*>/g;
-const htmlIn = (text) => /<[A-Za-z!/?]/.test(outsideCode(text).replace(AUTOLINK, ''));
+const AUTOLINK_AT = new RegExp(AUTOLINK.source, 'y');
+/** Whether text outside code has a `<` that starts HTML: one followed by a letter, `!`, `/` or `?` that is not an autolink. */
+const htmlIn = (text) => {
+  const plain = outsideCode(text);
+  for (let i = plain.indexOf('<'); i >= 0; i = plain.indexOf('<', i + 1)) {
+    if (!/[A-Za-z!/?]/.test(plain[i + 1] ?? '')) continue;
+    AUTOLINK_AT.lastIndex = i;
+    if (!AUTOLINK_AT.test(plain)) return true;
+  }
+  return false;
+};
 /**
  * Whether a line holds HTML outside code. A line with a pipe may be a table row, where GitHub reads
  * code spans cell by cell, so it is checked both whole and cell by cell.
@@ -162,12 +172,28 @@ export function scanDescription(body) {
       lines.push({ text: raw, raw, fenced: true, comment: false });
       return;
     }
-    if (/^ {1,3}(`{3,}|~{3,})/.test(raw)) problems.push(`${where}: a code fence starts in the first column`);
-    if (COMMENT_MARKS.test(outsideCode(raw))) problems.push(`${where}: an HTML comment goes on lines of its own, starting with "<!--" and ending with "-->"`);
-    else if (hasHtml(raw)) problems.push(`${where}: HTML is not allowed in the description (only an HTML comment on lines of its own)`);
+    if (/^ {1,3}(`{3,}|~{3,})/.test(raw) || /^[ \t]*(?:[-+*]|\d{1,9}[.)]|>)[ \t]*(`{3,}|~{3,})/.test(raw)) problems.push(`${where}: a code fence starts in the first column, on a line of its own`);
+    if (/^[ \t]+<!--/.test(raw)) problems.push(`${where}: an HTML comment starts in the first column`);
+    else if (COMMENT_MARKS.test(outsideCode(raw))) problems.push(`${where}: an HTML comment goes on lines of its own, starting with "<!--" and ending with "-->" (write an arrow like "-->" in backticks)`);
+    else if (hasHtml(raw)) problems.push(`${where}: HTML is not allowed in the description, only an HTML comment on lines of its own (write text like "Result<T, E>" in backticks)`);
     lines.push({ text: raw, raw, fenced: false, comment: false });
   });
   if (inComment) problems.push('an HTML comment is never closed with "-->", so GitHub hides the rest of the description');
+  // A code span can run onto the next line of its paragraph, so a paragraph is also read as a whole.
+  let start = -1;
+  const flush = (end) => {
+    if (start < 0) return;
+    const para = lines.slice(start, end).map((l) => l.text).join('\n');
+    const one = lines.slice(start, end).some((l) => COMMENT_MARKS.test(outsideCode(l.text)) || hasHtml(l.text));
+    if (!one && (COMMENT_MARKS.test(outsideCode(para)) || htmlIn(para))) problems.push(`description lines ${start + 1}-${end}: HTML outside code once a code span that runs across lines is read as GitHub reads it`);
+    start = -1;
+  };
+  lines.forEach((l, k) => {
+    const breaks = l.fenced || l.comment || isBlank(l.text) || l.text.startsWith('|') || atx(l.text);
+    if (breaks) flush(k);
+    else if (start < 0) start = k;
+  });
+  flush(lines.length);
   return { lines, problems };
 }
 
@@ -177,7 +203,7 @@ export const stripComments = (body) => scanDescription(body).lines.map((l) => l.
 const atx = (line) => line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/);
 const EXACT_HEADING = /^## Reviews[ \t]*$/;
 /** Text that could pass for "Reviews" to a reader: the word anywhere, invisible characters, or a word mixing Latin with another script. */
-const mayReadAsReviews = (text) => /review/i.test(text) || /\p{Cf}/u.test(text) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(text);
+const mayReadAsReviews = (text) => /\breview/i.test(text) || /\p{Cf}/u.test(text) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(text);
 
 /**
  * Problems with the description as a whole: everything scanDescription finds, any heading that could
@@ -191,7 +217,7 @@ export function checkDescription(body) {
     const { text, fenced, comment } = lines[i];
     if (fenced || comment) continue;
     const where = `description line ${i + 1}`;
-    const h = atx(text);
+    const h = atx(text.replace(/^(?:[ \t]*(?:[-+*]|\d{1,9}[.)]|>)[ \t]+)+/, ''));
     if (h && !EXACT_HEADING.test(text) && mayReadAsReviews(h[2] ?? '')) problems.push(`${where}: only the record's own heading may name reviews, and it must be exactly "## Reviews" (found "${text.trim()}")`);
     if (EXACT_HEADING.test(text) && i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: "## Reviews" comes after a blank line`);
     if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && i > 0 && !isBlank(lines[i - 1].text) && !lines[i - 1].fenced) {
@@ -265,7 +291,186 @@ const isDash = (cell) => ['-', '—', '–', ''].includes(bare(cell));
  * heading or draws a rule.
  */
 export const isPlainProse = (line) =>
-  /^[^\s#|`~<>=]/.test(line) && !line.includes('|') && !/^([-*_])([ \t]*\1){2,}[ \t]*$/.test(line) && !/^[-+*][ \t]*$/.test(line) && !/^-+[ \t]*$/.test(line);
+  /^[^\s#|`~<>=]/.test(line) &&
+  !/^(?:[-+*]|\d{1,9}[.)])[ \t]+[#|`~<>]/.test(line) && !line.includes('|') && !/^([-*_])([ \t]*\1){2,}[ \t]*$/.test(line) && !/^[-+*][ \t]*$/.test(line) && !/^-+[ \t]*$/.test(line);
+
+// ---------------------------------------------------------------- What GitHub itself shows
+//
+// The line reader above cannot follow every way Markdown renders. So the check also reads GitHub's own
+// rendering of the description (the pull request's `body_html`) and compares the Reviews section there,
+// block by block and cell by cell, with the section it parsed. A section that GitHub hides, shows
+// somewhere else, or shows with other values fails.
+
+const CLOSES_P = new Set(['address', 'article', 'aside', 'blockquote', 'details', 'dialog', 'div', 'dl', 'fieldset', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'main', 'menu', 'nav', 'ol', 'p', 'pre', 'section', 'summary', 'table', 'ul']);
+const VOID = new Set(['area', 'br', 'col', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr']);
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const decode = (s) =>
+  s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === '#') {
+      const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    }
+    return ENTITIES[e.toLowerCase()] ?? m;
+  });
+
+/** GitHub's rendered HTML as a tree of `{ tag, cls, children }` and text strings. */
+export function parseHtml(html) {
+  const root = { tag: '#root', cls: '', children: [] };
+  const stack = [root];
+  const TOKEN = /<!--[\s\S]*?-->|<(\/?)([A-Za-z][A-Za-z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>|[^<]+|</g;
+  for (const m of html.matchAll(TOKEN)) {
+    const top = stack.at(-1);
+    if (m[0].startsWith('<!--')) continue;
+    if (m[2] === undefined) {
+      top.children.push(decode(m[0]));
+      continue;
+    }
+    const tag = m[2].toLowerCase();
+    if (m[1]) {
+      const at = stack.findLastIndex((n) => n.tag === tag);
+      if (at > 0) stack.length = at;
+      continue;
+    }
+    const cls = (m[3].match(/\bclass\s*=\s*"([^"]*)"/i) ?? [])[1] ?? '';
+    // As a browser does: a block element closes an open paragraph, so it cannot hide inside one.
+    if (CLOSES_P.has(tag)) {
+      const at = stack.findLastIndex((n) => n.tag === 'p');
+      if (at > 0) stack.length = at;
+    }
+    const node = { tag, cls, children: [] };
+    stack.at(-1).children.push(node);
+    if (!VOID.has(tag) && !m[3].trimEnd().endsWith('/')) stack.push(node);
+  }
+  return root;
+}
+
+/** The text a reader sees in a node: no heading anchors or icons. */
+export function textOf(node) {
+  if (typeof node === 'string') return node;
+  if (node.tag === 'svg' || /\banchor\b/.test(node.cls)) return '';
+  return node.children.map(textOf).join('');
+}
+
+/** Wrappers GitHub puts around a block, which a reader does not see. */
+const isWrapper = (n) => typeof n !== 'string' && (n.tag === 'markdown-accessiblity-table' || n.tag === 'markdown-accessibility-table' || (n.tag === 'div' && /\bmarkdown-heading\b/.test(n.cls)));
+const topBlocks = (root) => root.children.flatMap((n) => (isWrapper(n) ? n.children : [n])).filter((n) => typeof n !== 'string' || n.trim() !== '');
+const HEADING = /^h[1-6]$/;
+const walk = (node, visit, depth = 0) => {
+  if (typeof node === 'string') return;
+  visit(node, depth);
+  for (const c of node.children) walk(c, visit, depth + (isWrapper(node) || node.tag === '#root' ? 0 : 1));
+};
+
+/** Heading text reduced to what a reader takes in: compatibility forms folded, invisible characters gone. */
+const readable = (text) => text.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ').trim();
+const INLINE = new Set(['a', 'b', 'br', 'code', 'del', 'em', 'g-emoji', 'i', 'kbd', 's', 'span', 'strong', 'sub', 'sup', 'tt']);
+const TABLE_PARTS = new Set(['table', 'thead', 'tbody', 'tr', 'th', 'td']);
+
+/** Markdown text as a reader sees it, for comparing: code spans lose their backticks; other markup stays and so would not match. */
+const plainText = (md) => md.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (m, ticks, inner) => inner.replace(/^ (.*) $/, '$1')).trim();
+
+/** The blocks of the section as the check read it: headings, tables (rows of cells) and paragraphs. */
+function readBlocks(section) {
+  const lines = section.split('\n');
+  const blocks = [];
+  let i = 1;
+  while (i < lines.length) {
+    if (isBlank(lines[i])) {
+      i += 1;
+      continue;
+    }
+    const line = i + 1;
+    const h = atx(lines[i]);
+    if (h) {
+      blocks.push({ kind: `h${h[1].length}`, text: plainText(h[2] ?? ''), line });
+      i += 1;
+      continue;
+    }
+    const group = [];
+    while (i < lines.length && !isBlank(lines[i]) && !atx(lines[i])) group.push(lines[i++]);
+    if (group[0].startsWith('|')) {
+      blocks.push({ kind: 'table', rows: group.filter((_, k) => k !== 1).map((r) => splitRow(r).map(plainText)), line });
+    } else if (/^([-+*]|\d{1,9}[.)])([ \t]|$)/.test(group[0])) {
+      blocks.push({ kind: 'list', line });
+    } else blocks.push({ kind: 'p', text: plainText(group.join(' ')), line });
+  }
+  return blocks;
+}
+
+/** Cell and line text compared the way GitHub may write it: spaces collapsed, commit SHAs cut to 7, ranges with two dots. */
+const sameText = (shown, read) => {
+  const norm = (s) => s.replace(/\s+/g, ' ').trim().replace(/\b([0-9a-f]{7})[0-9a-f]{1,33}\b/g, '$1').replace(/\.{3}/g, '..');
+  return norm(shown) === norm(read);
+};
+
+/**
+ * Problems with GitHub's rendering of the description (`html`, its `body_html`) against the section the
+ * check parsed. Every heading in the rendering that reads as the record's must be the one top-level
+ * `<h2>Reviews</h2>`, every heading must be in plain letters, and the blocks under it must match.
+ */
+export function checkRendered(html, section) {
+  const problems = [];
+  const root = parseHtml(html ?? '');
+  const tops = topBlocks(root);
+  walk(root, (n, depth) => {
+    if (!HEADING.test(n.tag)) return;
+    const text = readable(textOf(n));
+    const isRecord = n.tag === 'h2' && text === 'Reviews' && depth === 0;
+    if (!isRecord && /\breview/i.test(text)) problems.push(`GitHub shows a heading "${text}" that could pass for the record's; only the one "## Reviews" heading may name reviews`);
+    if (/[^\p{ASCII}]/u.test(text.replace(/[^\p{L}]/gu, ''))) problems.push(`GitHub shows a heading "${text}" with letters outside plain ASCII; a heading in another script can pass for "Reviews", so headings are written in plain letters`);
+  });
+  const starts = tops.flatMap((n, k) => (typeof n !== 'string' && n.tag === 'h2' && readable(textOf(n)) === 'Reviews' ? [k] : []));
+  if (starts.length !== 1) {
+    problems.push(starts.length === 0 ? 'GitHub does not show a "Reviews" heading at the top level of the description, so the record the check read is hidden or nested' : 'GitHub shows more than one "Reviews" heading');
+    return problems;
+  }
+  const shown = [];
+  for (const n of tops.slice(starts[0] + 1)) {
+    if (typeof n === 'string') {
+      shown.push({ kind: 'text', text: n });
+      continue;
+    }
+    if (n.tag === 'h1' || n.tag === 'h2') break;
+    if (n.tag === 'table') {
+      const rows = [];
+      walk(n, (r) => {
+        if (r.tag === 'tr') rows.push(r.children.filter((c) => typeof c !== 'string' && (c.tag === 'td' || c.tag === 'th')).map((c) => textOf(c).trim()));
+      });
+      shown.push({ kind: 'table', rows, node: n });
+    } else if (n.tag === 'ul' || n.tag === 'ol') shown.push({ kind: 'list', node: n });
+    else shown.push({ kind: n.tag, text: textOf(n).trim(), node: n });
+  }
+  for (const b of shown) {
+    if (!b.node) continue;
+    walk(b.node, (d, depth) => {
+      if (depth === 0) return;
+      if (HEADING.test(d.tag)) problems.push(`GitHub shows a heading inside a ${b.kind} in the Reviews section`);
+      else if (!INLINE.has(d.tag) && !TABLE_PARTS.has(d.tag) && !['li', 'p', 'input'].includes(d.tag)) problems.push(`GitHub shows <${d.tag}> in the Reviews section; only headings, tables, paragraphs and lists are allowed there`);
+    });
+  }
+  const read = readBlocks(section);
+  const n = Math.max(read.length, shown.length);
+  for (let k = 0; k < n; k += 1) {
+    const r = read[k];
+    const s = shown[k];
+    const where = r ? `Reviews line ${r.line}` : 'the end of the Reviews section';
+    if (!r || !s || r.kind !== s.kind) {
+      problems.push(`${where}: GitHub shows ${s ? (s.kind === 'text' ? 'loose text' : `a ${s.kind}`) : 'nothing'} where the check read ${r ? `a ${r.kind}` : 'nothing'}`);
+      return problems;
+    }
+    if (r.kind === 'table') {
+      if (r.rows.length !== s.rows.length) problems.push(`${where}: GitHub shows a table of ${s.rows.length} rows where the check read ${r.rows.length}`);
+      r.rows.forEach((cells, y) => {
+        const got = s.rows[y] ?? [];
+        if (cells.length !== got.length) problems.push(`${where}: row ${y + 1} has ${got.length} cells on GitHub and ${cells.length} as read`);
+        else cells.forEach((c, x) => !sameText(got[x], c) && problems.push(`${where}: row ${y + 1}, cell ${x + 1} shows "${got[x]}" on GitHub but reads "${c}"`));
+      });
+    } else if (r.kind !== 'list' && !sameText(s.text, r.text) && (/^h/.test(r.kind) || /^(Open issues:|No findings)/.test(r.text))) {
+      problems.push(`${where}: GitHub shows "${s.text}" where the check read "${r.text}"`);
+    }
+  }
+  return problems;
+}
 
 function parseWhere(cell) {
   if (isDash(cell)) return { ok: true, value: null };
@@ -417,6 +622,9 @@ export function parseReviews(section) {
         if (!isTableLine(row)) {
           problems.push(`${rowWhere}: every line of a table starts and ends with "|", and a blank line ends the table`);
           ragged = true;
+        } else if (row.includes('\\\\|')) {
+          problems.push(`${rowWhere}: a backslash before a "\\|" in a cell splits differently on GitHub; leave it out`);
+          ragged = true;
         }
         block.push({ cells: splitRow(row), where: rowWhere });
         i += 1;
@@ -481,9 +689,10 @@ const countLines = (text) => {
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
- * Source code with its comments turned into spaces (line breaks kept), so a commented-out test does
- * not count. Strings are kept: in a script `'`, `"` and `` ` `` open one, in Rust only `"` does (a
- * `'` there may start a lifetime), and Rust block comments nest.
+ * Source code with its line and block comments turned into spaces (line breaks kept), so a
+ * commented-out test does not count. In a script `'`, `"` and `` ` `` open a string, which is kept
+ * (a test's name is in one); a regular expression literal is not recognised. In Rust `"…"` and raw
+ * strings run across lines and are blanked too, `'x'` is a character, and block comments nest.
  */
 export function stripCodeComments(source, rust) {
   const quotes = rust ? '"' : '\'"`';
@@ -493,13 +702,23 @@ export function stripCodeComments(source, rust) {
   while (i < source.length) {
     const c = source[i];
     const char = rust && c === "'" ? source.slice(i).match(/^'(?:\\.[^']{0,9}|[^\\'\n])'/) : null;
+    const raw = rust && (c === 'r' || c === 'b') ? source.slice(i, i + 300).match(/^b?r(#*)"/) : null;
     if (char) {
       out += char[0];
       i += char[0].length;
+    } else if (raw && !/\w/.test(source[i - 1] ?? '')) {
+      // A Rust raw string: r"…", r#"…"#, with no escapes.
+      const end = source.indexOf(`"${raw[1]}`, i + raw[0].length);
+      const stop = end < 0 ? source.length : end + 1 + raw[1].length;
+      out += blank(source.slice(i, stop));
+      i = stop;
     } else if (quotes.includes(c)) {
+      // Rust and template strings run across lines; a script's '…' or "…" ends at the line.
+      const multiline = rust || c === '`';
       let j = i + 1;
-      while (j < source.length && source[j] !== c && !(c !== '`' && source[j] === '\n')) j += source[j] === '\\' ? 2 : 1;
-      out += source.slice(i, j + 1);
+      while (j < source.length && source[j] !== c && !(!multiline && source[j] === '\n')) j += source[j] === '\\' ? 2 : 1;
+      // Rust test names are never in strings, so a Rust string is blanked; a script's is kept.
+      out += rust ? blank(source.slice(i, j + 1)) : source.slice(i, j + 1);
       i = j + 1;
     } else if (c === '/' && source[i + 1] === '/') {
       let j = source.indexOf('\n', i);
@@ -537,8 +756,14 @@ export function definesTest(file, source, name) {
   const n = escapeRegExp(name);
   if (file.endsWith('.rs')) {
     const code = stripCodeComments(source, true);
-    const between = String.raw`(?:\s|#\[[^\]\n]*\])*`;
-    return new RegExp(String.raw`^[ \t]*#\[(?:\w+::)*test(?:\([^)\n]*\))?\]${between}(?:pub(?:\([^)\n]*\))?\s+)?(?:async\s+)?fn\s+${n}\s*[<(]`, 'm').test(code);
+    // Find each `fn name(` first, then read back over its qualifiers and attributes, so the work stays
+    // linear in the file's size however many tests it has.
+    const before = /(?:^|\n)[ \t]*((?:#\[[^\]\n]*\]\s*)+)(?:pub(?:\([^)\n]*\))?\s+)?(?:async\s+)?$/;
+    for (const m of code.matchAll(new RegExp(String.raw`\bfn\s+${n}\s*[<(]`, 'g'))) {
+      const head = code.slice(Math.max(0, m.index - 2000), m.index).match(before);
+      if (head && /#\[(?:\w+::)*test(?:\([^)\n]*\))?\]/.test(head[1])) return true;
+    }
+    return false;
   }
   if (/\.(m?js|cjs|ts|tsx)$/.test(file)) return new RegExp(`\\b(test|it)\\s*\\(\\s*(['"\`])${n}\\2`).test(stripCodeComments(source, false));
   return false;
@@ -811,6 +1036,12 @@ export function makeGitHub({ token, repo, fetchImpl = fetch, apiUrl = 'https://a
       headers: { Accept: accept, Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'aegis-win-verify-reviews' },
     });
   };
+  const getAs = async (path, accept) => {
+    const res = await request(path, accept, true);
+    if (res.status === 404 || res.status === 422) return null;
+    if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${path}`);
+    return res.json();
+  };
   const get = async (path, { counted = true } = {}) => {
     if (cache.has(path)) return cache.get(path);
     const res = await request(path, 'application/vnd.github+json', counted);
@@ -828,6 +1059,11 @@ export function makeGitHub({ token, repo, fetchImpl = fetch, apiUrl = 'https://a
     },
     async pull(n) {
       return get(`/pulls/${enc(n)}`);
+    },
+    /** The description and GitHub's own HTML rendering of it, read together and never cached. */
+    async rendered(n) {
+      const pull = await getAs(`/pulls/${enc(n)}`, 'application/vnd.github.full+json');
+      return pull && { body: pull.body ?? '', body_html: pull.body_html ?? '' };
     },
     async prCommits(n) {
       const all = [];
@@ -897,7 +1133,7 @@ export function makeGitHub({ token, repo, fetchImpl = fetch, apiUrl = 'https://a
 }
 
 /** Checks one pull request. `body` and `title` stand in for the live ones (CI passes the event's). */
-export async function checkPullRequest({ gh, number, body, title, waitMinutes = 0, waiterOptions }) {
+export async function checkPullRequest({ gh, number, body, title, waitMinutes = 0, waiterOptions, rendered = true }) {
   const pull = await gh.pull(number);
   if (!pull) throw new Error(`pull request #${number} not found`);
   const pr = { number: pull.number, headSha: pull.head.sha, title: title ?? pull.title };
@@ -917,9 +1153,17 @@ export async function checkPullRequest({ gh, number, body, title, waitMinutes = 
   const parsed = parseReviews(section);
   parsed.problems.unshift(...problems.splice(0));
   problems.push(...parsed.problems);
+  const notes = [];
+  if (rendered) {
+    // GitHub's rendering of the description now; it must be the same description the check read.
+    const view = await gh.rendered(number);
+    if (!view || typeof view.body_html !== 'string') problems.push('GitHub did not return its rendering of the description');
+    else if ((view.body ?? '').replace(/\r\n/g, '\n') !== text.replace(/\r\n/g, '\n')) problems.push('the description changed after this check started; the check of the newer version is the one that counts');
+    else problems.push(...checkRendered(view.body_html, section));
+  }
   const verified = await verifyReviews(parsed, pr, gh, { waitForCi: ciWaiter(gh, pr.headSha, waitMinutes, waiterOptions) });
   problems.push(...verified.problems);
-  return { pr, section, problems, notes: verified.notes };
+  return { pr, section, problems, notes: [...notes, ...verified.notes] };
 }
 
 const appendSummary = (text) => {
@@ -957,7 +1201,9 @@ async function main() {
     body: bodyFile ? fs.readFileSync(bodyFile, 'utf8') : fromEvent ? event.pull_request.body ?? '' : undefined,
     title: fromEvent ? event.pull_request.title : undefined,
     waitMinutes: Number(process.env.REVIEWS_CI_WAIT_MINUTES ?? 0),
+    rendered: !bodyFile,
   });
+  if (bodyFile) result.notes.unshift("GitHub's rendering was not compared, because the description was read from a file");
   const text = report(result);
   appendSummary(text);
   printSafely(text);

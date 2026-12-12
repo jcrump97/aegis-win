@@ -21,6 +21,9 @@ import {
   report,
   snapshot,
   snapshotEvent,
+  checkRendered,
+  parseHtml,
+  textOf,
   splitRow,
   stripComments,
   verifyReviews,
@@ -69,6 +72,9 @@ function fakeGitHub(overrides = {}) {
   const resolve = (sha) => o.commits[sha] ?? LINE.find((c) => c.startsWith(sha)) ?? null;
   return {
     forgot: 0,
+    async rendered() {
+      return o.rendered ?? null;
+    },
     async pull() {
       return { number: 7, head: { sha: C3 }, title: '(feat) A change', body: '' };
     },
@@ -158,8 +164,9 @@ Open issues: #12
 
 const pr = { number: 7, headSha: C3, title: '(feat) A change' };
 
+// Most cases leave GitHub's rendering out; its own test below gives the fake API a rendering.
 async function check(body, gh = fakeGitHub(), title = pr.title) {
-  return checkPullRequest({ gh, number: 7, body, title });
+  return checkPullRequest({ gh, number: 7, body, title, rendered: false });
 }
 
 test('Reviews record: a record that matches GitHub passes, and the parser reads every cell', async () => {
@@ -194,7 +201,6 @@ test('Reviews record: the section is cut where GitHub ends it, with comments bla
   assert.equal(extractReviews(`${GOOD}\n## Reviews\n`).count, 2);
   assert.ok(!extractReviews(`${GOOD}\n## Reviews\nlater\n`).text.includes('later'), 'a second section ends the first');
   assert.deepEqual(splitRow('| a | b \\| c | `d` |'), ['a', 'b | c', '`d`']);
-  assert.deepEqual(splitRow('| a \\\\| b |'), ['a \\\\', 'b'], 'an escaped backslash does not escape the pipe after it');
   assert.equal(stripComments('a\n\n<!-- b\nc -->\n```\n<!-- e -->\n```'), `a\n\n${' '.repeat(6)}\n${' '.repeat(5)}\n\`\`\`\n<!-- e -->\n\`\`\``, 'a comment spans lines, but not inside a fence');
 });
 
@@ -229,6 +235,13 @@ const RENDER_CASES = [
   ['text after a comment', (b) => b.replace('Words.', 'Words.\n\n<!-- x --> shown'), /text after "-->"/],
   ['a comment that is never closed', (b) => `${b}\n<!-- x\n`, /never closed/],
   ['a fence in a list item', (b) => b.replace('Words.', '- Words.\n  ```'), /a code fence starts in the first column/],
+  ['a fence on a list marker line', (b) => b.replace('Words.', '- ```\n\nWords.'), /a code fence starts in the first column, on a line of its own/],
+  ['a comment indented into a list item', (b) => b.replace('Words.', '- Words.\n\n  <!-- x -->'), /an HTML comment starts in the first column/],
+  ['HTML after a code span that runs across lines', (b) => b.replace('Words.', 'Uses the `foo\n` helper <details> and `bar`.'), /HTML outside code once a code span that runs across lines/],
+  ['a heading inside a list item', (b) => `${b}\n- ## Reviews\n`, /must be exactly "## Reviews"/],
+  ['a heading inside a quote', (b) => `${b}\n> ## Reviews\n`, /must be exactly "## Reviews"/],
+  ['a round heading inside a list item in the section', (b) => b.replace('No findings.', 'No findings.\n\n- ### Round 3'), /not a round heading, table/],
+  ['a doubled backslash before a pipe in a row', (b) => b.replace('| Later |', '| Later \\\\| x |'), /splits differently on GitHub/],
   ['HTML between backticks in two cells', (b) => b.replace('| Later |', '| `Later | <b>x</b> | y` |'), /HTML is not allowed/],
   ['a row without pipes still in the table', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later | - | filed #12 | - | - |\n4 | must-fix | Hidden | - | open | - | -'), /every line of a table starts and ends with "\|"/],
   ['a separator with too few cells', (b) => b.replace('|---|---|---|---|---|---|---|', '|---|---|---|---|---|---|'), /the separator row has 6 cells and the header 7/],
@@ -255,6 +268,7 @@ test('Reviews record: anything GitHub could render differently from how the chec
   assert.deepEqual(checkDescription('<!-- a -->\n## Reviews\n'), [], 'a comment line is a blank line before the heading');
   assert.deepEqual(checkDescription('Use `<b>` and `<!--`, <https://example.com/a> and <me@example.com>.\n'), [], 'code and autolinks are not HTML');
   assert.deepEqual(checkDescription('Not \\<b> HTML.\n'), [], 'an escaped < is not HTML');
+  assert.deepEqual(checkDescription('## Preview\n\n- a list item\n'), [], 'a heading that only contains the letters is not refused');
   assert.equal(extractReviews('```a`b\n## Reviews\n').count, 1, 'a backtick line with a backtick in its info string opens no fence');
 });
 
@@ -296,6 +310,92 @@ const FORMAT_CASES = [
   ['an Open issues line that is not a list', (b) => b.replace('Open issues: #12', 'Open issues: twelve'), /lists issue numbers/],
   ['an Open issues line before a round', (b) => b.replace('### Round 2', 'Open issues: none\n\n### Round 2'), /comes after the last round/],
 ];
+
+// GitHub's rendering of GOOD, written the way the API's body_html writes it: comments gone, tables in a
+// wrapper, code in <code>, commit SHAs and issue numbers as links.
+const commitLink = (sha) => `<a class="commit-link" href="https://github.com/o/r/commit/${sha}"><tt>${short(sha)}</tt></a>`;
+const GOOD_HTML = `<h2 dir="auto">What this changes</h2>
+<p dir="auto">Words.</p>
+<div class="snippet-clipboard-content notranslate position-relative overflow-auto"><pre class="notranslate"><code>## Reviews
+A section inside a fence is not the record.
+</code></pre></div>
+<h2 dir="auto">Reviews</h2>
+<h3 dir="auto">Round 1</h3>
+<p dir="auto">Prose here is allowed.</p>
+<markdown-accessiblity-table><table role="table">
+<thead><tr><th>Field</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>Reviewer</td><td><code class="notranslate">cse_01AbCdEfGhIj</code></td></tr>
+<tr><td>Date</td><td>2026-12-12</td></tr>
+<tr><td>Commits</td><td><code class="notranslate">${short(BASE)}..${short(C1)}</code></td></tr>
+<tr><td>CI</td><td>run 101 on <code class="notranslate">${short(C1)}</code></td></tr>
+</tbody></table></markdown-accessiblity-table>
+<markdown-accessiblity-table><table role="table">
+<thead><tr><th>#</th><th>Severity</th><th>Finding</th><th>Where</th><th>Status</th><th>Fix</th><th>Test</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>must-fix</td><td>The fix | with a pipe</td><td><code class="notranslate">src/lib.rs:2-3</code></td><td>fixed</td><td><code class="notranslate">${short(C2)}</code></td><td><code class="notranslate">tests/unit.rs :: the_fix_holds</code></td></tr>
+<tr><td>2</td><td>should-fix</td><td>Another</td><td><code class="notranslate">src/lib.rs:1</code></td><td>fixed</td><td>${commitLink(C3)}</td><td>tests/ui.test.mjs :: the page shows it</td></tr>
+<tr><td>3</td><td>minor</td><td>Later</td><td>-</td><td>filed <a class="issue-link js-issue-link" href="https://github.com/o/r/issues/12">#12</a></td><td>-</td><td>-</td></tr>
+</tbody></table></markdown-accessiblity-table>
+<h3 dir="auto">Round 2</h3>
+<markdown-accessiblity-table><table role="table">
+<thead><tr><th>Field</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>Reviewer</td><td>session_01KlMnOpQr</td></tr>
+<tr><td>Date</td><td>2026-12-12</td></tr>
+<tr><td>Commits</td><td>${short(C1)}..${commitLink(C3)}</td></tr>
+<tr><td>CI</td><td>run 103 on ${commitLink(C3)}</td></tr>
+</tbody></table></markdown-accessiblity-table>
+<p dir="auto">No findings.</p>
+<p dir="auto">Open issues: <a class="issue-link js-issue-link" href="https://github.com/o/r/issues/12">#12</a></p>
+<h2 dir="auto">Checklist</h2>
+<ul class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" disabled="" class="task-list-item-checkbox" checked=""> Everything.</li>
+</ul>
+`;
+const SECTION_START = '<h2 dir="auto">Reviews</h2>';
+const SECTION_END = '<h2 dir="auto">Checklist</h2>';
+
+// Renderings in which GitHub shows the reader something other than the record the check read.
+const SHOWN_CASES = [
+  ['the record collapsed in a details block', (h) => h.replace(SECTION_START, `<details><summary>Changelog</summary>${SECTION_START}`).replace(SECTION_END, `</details>${SECTION_END}`), /does not show a "Reviews" heading at the top level/],
+  ['the record inside a quote', (h) => h.replace(SECTION_START, `<blockquote>${SECTION_START}`).replace(SECTION_END, `</blockquote>${SECTION_END}`), /does not show a "Reviews" heading at the top level/],
+  ['a second record shown with emphasis in its heading', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Rev<em>i</em>ews</h2>'), /more than one "Reviews" heading/],
+  ['a heading written with an entity', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Re&#118;iews</h2>'), /more than one "Reviews" heading/],
+  ['a heading with an invisible character', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Re&#x200B;views</h2>'), /more than one "Reviews" heading/],
+  ['a full-width heading', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Ｒｅｖｉｅｗｓ</h2>'), /more than one "Reviews" heading/],
+  ['a heading in another script', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Rеviews</h2>'), /letters outside plain ASCII/],
+  ['another heading that names reviews', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h3 dir="auto">Code reviews</h3>'), /could pass for the record's/],
+  ['a value GitHub shows differently', (h) => h.replace('<td>fixed</td><td><code class="notranslate">1111111', '<td>open</td><td><code class="notranslate">1111111').replace(`<td>fixed</td><td><code class="notranslate">${short(C2)}`, `<td>open</td><td><code class="notranslate">${short(C2)}`), /cell 5 shows "open" on GitHub but reads "fixed"/],
+  ['cells merged on GitHub', (h) => h.replace('<td>Another</td><td><code class="notranslate">src/lib.rs:1</code></td>', '<td>Another src/lib.rs:1</td>'), /has 6 cells on GitHub and 7 as read/],
+  ['a round heading GitHub shows inside a list', (h) => h.replace('<h3 dir="auto">Round 2</h3>', '<ul><li><h3>Round 2</h3></li></ul>'), /heading inside a list/],
+  ['a picture in the section', (h) => h.replace('<p dir="auto">Prose here is allowed.</p>', '<p dir="auto">Prose here is allowed. <img src="x.png" alt="a clean record"></p>'), /<img>/],
+  ['loose HTML in the section', (h) => h.replace('<p dir="auto">No findings.</p>', '<details><summary>No findings.</summary></details>'), /shows a details where the check read a p/],
+  ['text GitHub shows where the check read none', (h) => h.replace('<p dir="auto">No findings.</p>', '<p dir="auto">No findings.</p><p dir="auto">Round 3 was clean.</p>'), /GitHub shows a p where the check read nothing/],
+  ['the open issues line shown differently', (h) => h.replace('Open issues: <a', 'Open issues: none <a'), /GitHub shows "Open issues: none #12" where the check read "Open issues: #12"/],
+];
+
+test("Reviews record: GitHub's own rendering must show the same record the check read", async () => {
+  const gh = (html, body = GOOD) => fakeGitHub({ rendered: { body, body_html: html } });
+  const run = (html, body) => checkPullRequest({ gh: gh(html, body), number: 7, body: GOOD, title: pr.title });
+  let result = await run(GOOD_HTML);
+  assert.deepEqual(result.problems, [], 'the rendering of the good record matches it');
+  result = await run(GOOD_HTML, GOOD.replace(/\n/g, '\r\n'));
+  assert.deepEqual(result.problems, [], 'line endings do not count as a change');
+  for (const [name, edit, expected] of SHOWN_CASES) {
+    const html = edit(GOOD_HTML);
+    assert.notEqual(html, GOOD_HTML, `${name}: the edit applies`);
+    const problems = checkRendered(html, extractReviews(GOOD).text);
+    assert.ok(problems.some((p) => expected.test(p)), `${name}: expected ${expected}, got ${JSON.stringify(problems)}`);
+  }
+  result = await run(GOOD_HTML, `${GOOD}\nedited`);
+  assert.match(result.problems.join('\n'), /the description changed after this check started/);
+  result = await checkPullRequest({ gh: fakeGitHub(), number: 7, body: GOOD, title: pr.title });
+  assert.match(result.problems.join('\n'), /GitHub did not return its rendering/);
+
+  const tree = parseHtml('<p>a &amp; b &#60;c&gt; &#x41;<br>d<a class="anchor"><svg>x</svg>hidden</a></p>');
+  assert.equal(textOf(tree), 'a & b <c> Ad', 'entities decode; heading anchors and icons are not text');
+});
 
 test('Reviews record: every format mistake fails closed, with a message that names it', async () => {
   for (const [name, edit, expected] of FORMAT_CASES) {
