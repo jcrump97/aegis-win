@@ -7,7 +7,7 @@
  *   node scripts/check-commit-messages.mjs <base>..<head>
  *   BASE_SHA=... HEAD_SHA=... [PR_BODY=...] node scripts/check-commit-messages.mjs
  *
- * PR_TITLE (when set) and PR_BODY are checked too. Merge commits are skipped. tests/17-contributor-process.test.mjs keeps the
+ * PR_TITLE (when set) and PR_BODY are checked too. Merge commits are skipped. tests/19-commit-messages.test.mjs keeps the
  * two patterns below equal to the hook's.
  */
 import { execFileSync } from 'node:child_process';
