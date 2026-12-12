@@ -4,17 +4,25 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 
 import {
+  CI_WORKFLOW,
+  EXPECTED_WORKFLOWS,
   FINDING_COLUMNS,
-  SELF_CHECK,
+  LIMITS,
+  SELF_WORKFLOW,
+  checkDescription,
   checkPullRequest,
+  ciWaiter,
   definesTest,
   extractReviews,
-  latestPerName,
+  judgeHeadCi,
   makeGitHub,
   parseReviews,
+  printSafely,
   report,
   snapshot,
+  snapshotEvent,
   splitRow,
+  stripComments,
   verifyReviews,
 } from '../scripts/verify-reviews.mjs';
 
@@ -26,35 +34,43 @@ const C2 = hex('2');
 const C3 = hex('3');
 const LINE = [BASE, C1, C2, C3];
 const short = (sha) => sha.slice(0, 7);
+const CHECK_MESSAGES = '.github/workflows/check-messages.yml';
+
+const run = (id, path, sha, conclusion = 'success', event = 'pull_request', status = 'completed') => ({ id, path, event, head_sha: sha, status, conclusion });
 
 /** A stand-in for the GitHub API (the interface of makeGitHub), with every answer editable per test. */
 function fakeGitHub(overrides = {}) {
   const files = {
     [`${C1}:src/lib.rs`]: 'line 1\nline 2\nline 3\n',
     [`${C3}:src/lib.rs`]: 'line 1\nline 2\nline 3\nline 4\n',
-    [`${C3}:tests/unit.rs`]: 'fn helper() {}\n#[test]\nfn the_fix_holds() {}\n',
+    [`${C3}:tests/unit.rs`]: 'fn helper() {}\n\n#[test]\n// it holds\nfn the_fix_holds() {}\n',
     [`${C3}:tests/ui.test.mjs`]: "test('the page shows it', () => {});\n",
   };
   const runs = {
-    101: { id: 101, head_sha: C1, status: 'completed', conclusion: 'success' },
-    103: { id: 103, head_sha: C3, status: 'completed', conclusion: 'success' },
-    104: { id: 104, head_sha: C3, status: 'completed', conclusion: 'failure' },
+    101: run(101, CI_WORKFLOW, C1),
+    103: run(103, CI_WORKFLOW, C3),
+    104: run(104, CI_WORKFLOW, C3, 'failure'),
+    105: run(105, CHECK_MESSAGES, C1),
+    106: run(106, CI_WORKFLOW, C1, 'success', 'push'),
   };
-  const issues = { 12: { number: 12 }, 13: { number: 13, pull_request: {} } };
-  const checks = {
-    [C3]: [
-      { id: 1, name: 'verify-atomic-commit-and-tests', status: 'completed', conclusion: 'success' },
-      { id: 2, name: 'check-messages', status: 'completed', conclusion: 'cancelled' },
-      { id: 3, name: 'check-messages', status: 'completed', conclusion: 'success' },
-      { id: 4, name: SELF_CHECK, status: 'in_progress', conclusion: null },
-    ],
-  };
-  const o = { runs, issues, checks, prCommits: [C1, C2, C3], ...overrides, files: { ...files, ...overrides.extraFiles } };
-  const resolve = (sha) => LINE.find((c) => c.startsWith(sha)) ?? null;
+  const issues = { 12: { number: 12, state: 'open' }, 13: { number: 13, state: 'open', pull_request: {} }, 14: { number: 14, state: 'closed' } };
+  const headRuns = [
+    run(110, CI_WORKFLOW, C3, 'failure'),
+    run(111, CI_WORKFLOW, C3),
+    run(112, CHECK_MESSAGES, C3),
+    run(113, SELF_WORKFLOW, C3, null, 'pull_request_target', 'in_progress'),
+  ];
+  const headChecks = [
+    { id: 1, name: 'verify-reviews', app: { slug: 'github-actions' }, status: 'in_progress', conclusion: null },
+    { id: 2, name: 'CodeQL', app: { slug: 'github-advanced-security' }, status: 'completed', conclusion: 'failure' },
+    { id: 3, name: 'CodeQL', app: { slug: 'github-advanced-security' }, status: 'completed', conclusion: 'success' },
+  ];
+  const o = { runs, issues, workflowRuns: { [C3]: headRuns }, checks: { [C3]: headChecks }, prCommits: [C1, C2, C3], commits: {}, ...overrides, files: { ...files, ...overrides.extraFiles } };
+  const resolve = (sha) => o.commits[sha] ?? LINE.find((c) => c.startsWith(sha)) ?? null;
   return {
-    calls: [],
+    forgot: 0,
     async pull() {
-      return { number: 7, head: { sha: C3 }, body: o.body ?? '' };
+      return { number: 7, head: { sha: C3 }, title: '(feat) A change', body: '' };
     },
     async prCommits() {
       return o.prCommits;
@@ -69,11 +85,13 @@ function fakeGitHub(overrides = {}) {
       return { status: a < b ? 'ahead' : a === b ? 'identical' : 'behind', commits: a < b ? LINE.slice(a + 1, b + 1) : [] };
     },
     async fileAt(path, sha) {
-      this.calls.push(['fileAt', path, sha]);
       return o.files[`${sha}:${path}`] ?? null;
     },
     async run(id) {
       return o.runs[id] ?? null;
+    },
+    async workflowRuns(sha) {
+      return o.workflowRuns[sha] ?? [];
     },
     async checkRuns(sha) {
       return o.checks[sha] ?? [];
@@ -81,19 +99,28 @@ function fakeGitHub(overrides = {}) {
     async issue(n) {
       return o.issues[n] ?? null;
     },
-    forgetCheckRuns() {},
+    forgetCi() {
+      this.forgot += 1;
+    },
   };
 }
 
-const GOOD = `## What this changes
+const GOOD = `<!-- Title: start with the type tag. -->
 
-Words. A heading inside a fence is not the end of the section:
+## What this changes
+
+Words.
+
+\`\`\`
+## Reviews
+A section inside a fence is not the record.
+\`\`\`
 
 ## Reviews
 
-### Round 1 (fresh session)
+### Round 1
 
-Prose here is allowed.
+Prose here is allowed, and <!-- a comment --> is hidden.
 
 | Field | Value |
 |---|---|
@@ -108,12 +135,8 @@ Prose here is allowed.
 | 2 | should-fix | Another | \`src/lib.rs:1\` | fixed | ${short(C3)} | tests/ui.test.mjs :: the page shows it |
 | 3 | minor | Later | - | filed #12 | - | - |
 
-\`\`\`
-## Not a heading, it is in a fence
-| not | a | table |
-\`\`\`
-
 ### Round 2
+
 | Field | Value |
 |---|---|
 | Reviewer | session_01KlMnOpQr |
@@ -130,19 +153,17 @@ Open issues: #12
 - [x] Everything.
 `;
 
-const pr = { number: 7, headSha: C3 };
+const pr = { number: 7, headSha: C3, title: '(feat) A change' };
 
-async function check(body, gh = fakeGitHub()) {
-  const { text } = extractReviews(body);
-  const parsed = parseReviews(text);
-  const verified = await verifyReviews(parsed, pr, gh);
-  return { parse: parsed.problems, problems: [...parsed.problems, ...verified.problems], notes: verified.notes, parsed };
+async function check(body, gh = fakeGitHub(), title = pr.title) {
+  return checkPullRequest({ gh, number: 7, body, title });
 }
 
 test('Reviews record: a record that matches GitHub passes, and the parser reads every cell', async () => {
-  const { problems, notes, parsed } = await check(GOOD);
-  assert.deepEqual(problems, []);
-  assert.deepEqual(notes, []);
+  const result = await check(GOOD);
+  assert.deepEqual(result.problems, []);
+  assert.deepEqual(result.notes, []);
+  const parsed = parseReviews(extractReviews(GOOD).text);
   assert.equal(parsed.rounds.length, 2);
   const [r1, r2] = parsed.rounds;
   assert.equal(r1.reviewer, 'cse_01AbCdEfGhIj');
@@ -158,32 +179,72 @@ test('Reviews record: a record that matches GitHub passes, and the parser reads 
   assert.deepEqual(parsed.openIssues, [12]);
 });
 
-test('Reviews record: the section is cut exactly, ignores fenced headings, and keeps CRLF bytes', () => {
+test('Reviews record: the section is cut where GitHub ends it, with comments blanked and line endings normalized', () => {
   const { text, count } = extractReviews(GOOD);
-  assert.equal(count, 1);
-  assert.ok(text.startsWith('## Reviews\n'));
-  assert.ok(text.includes('## Not a heading, it is in a fence'), 'a fenced "##" line does not end the section');
+  assert.equal(count, 1, 'the fenced "## Reviews" is not counted');
+  assert.ok(text.startsWith('## Reviews\n\n### Round 1'));
   assert.ok(text.endsWith('Open issues: #12\n\n'), 'the section ends at the next level-two heading');
-  assert.ok(!text.includes('Checklist'));
-  const crlf = GOOD.replace(/\n/g, '\r\n');
-  const cut = extractReviews(crlf).text;
-  assert.equal(cut, text.replace(/\n/g, '\r\n'), 'CRLF is kept byte for byte, so the hash is of what GitHub holds');
-  assert.deepEqual(parseReviews(cut).problems, [], 'CRLF parses the same');
+  assert.ok(!text.includes('a comment') && text.includes(`Prose here is allowed, and ${' '.repeat(18)} is hidden.`), 'a comment becomes spaces');
+  assert.equal(extractReviews(GOOD.replace(/\n/g, '\r\n')).text, text, 'CRLF reads the same');
   assert.deepEqual(extractReviews('no section'), { text: null, count: 0 });
   assert.equal(extractReviews(`${GOOD}\n## Reviews\n`).count, 2);
+  assert.ok(!extractReviews(`${GOOD}\n## Reviews\nlater\n`).text.includes('later'), 'a second section ends the first');
   assert.deepEqual(splitRow('| a | b \\| c | `d` |'), ['a', 'b | c', '`d`']);
+  assert.equal(stripComments('a <!-- b\nc --> d\n```\n<!-- e -->\n```'), `a${' '.repeat(7)}\n${' '.repeat(6)}d\n\`\`\`\n<!-- e -->\n\`\`\``, 'a comment spans lines, but not inside a fence');
+});
+
+// Ways to make GitHub show something other than what the script reads. Each must fail.
+const RENDER_CASES = [
+  ['the record hidden in a comment', (b) => b.replace('## Reviews\n\n### Round 1', '<!--\n## Reviews\n\n### Round 1').replace('Open issues: #12', 'Open issues: #12\n-->'), /no "## Reviews" section/],
+  ['an unclosed comment hides the rest', (b) => b.replace('## Reviews\n\n### Round 1', '<!--\n\n## Reviews\n\n### Round 1'), /no "## Reviews" section/],
+  ['a heading with an indent', (b) => b.replace('\n## Reviews\n\n### Round 1', '\n ## Reviews\n\n### Round 1'), /must be exactly "## Reviews"/],
+  ['a lowercase heading', (b) => `${b}\n## reviews\n`, /must be exactly "## Reviews"/],
+  ['a closed heading', (b) => `${b}\n## Reviews ##\n`, /must be exactly "## Reviews"/],
+  ['a heading at another level', (b) => `${b}\n### Review\n`, /must be exactly "## Reviews"/],
+  ['an underlined heading', (b) => `${b}\nReviews\n=======\n`, /a heading underlined with "=======" that names reviews/],
+  ['an underlined heading with dashes', (b) => `${b}\nReviews\n--\n`, /a heading underlined with "--"/],
+  ['an HTML heading', (b) => `${b}\n<h2>Reviews</h2>\n`, /an HTML heading that names reviews/],
+  ['a carriage return alone', (b) => b.replace('Words.', 'Words.\rMore.'), /carriage return/],
+  ['an HTML block above the heading', (b) => b.replace('\n## Reviews\n\n### Round 1', '\n<div>\n## Reviews\n\n### Round 1'), /"## Reviews" comes after a blank line/],
+  ['a pre block that runs past blank lines', (b) => b.replace('Words.', '<pre>\nWords.'), /a <pre> block/],
+  ['a comment GitHub may read differently', (b) => b.replace('Words.', 'Words <!--> x -->.'), /write an HTML comment as/],
+  ['a comment marker on a line with code', (b) => b.replace('Words.', '`<!--` Words.'), /comment marker on a line with code/],
+  ['a row without pipes still in the table', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later | - | filed #12 | - | - |\n4 | must-fix | Hidden | - | open | - | -'), /every line of a table starts and ends with "\|"/],
+  ['a separator with too few cells', (b) => b.replace('|---|---|---|---|---|---|---|', '|---|---|---|---|---|---|'), /the separator row has 6 cells and the header 7/],
+  ['a row with too few cells', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later |'), /the header has 7 cells and this row 3/],
+  ['a table glued to prose', (b) => b.replace('Prose here is allowed, and <!-- a comment --> is hidden.\n\n', 'Prose.\n'), /a table starts after a blank line or a heading/],
+  ['HTML in the section', (b) => b.replace('Prose here is allowed', '<details>Prose here is allowed'), /HTML is not allowed/],
+  ['HTML in a row', (b) => b.replace('| Later |', '| Later <b>x</b> |'), /HTML is not allowed/],
+  ['an indented line, which is code', (b) => b.replace('Prose here is allowed', '    Prose here is allowed'), /not a round heading, table/],
+  ['a fence inside the section', (b) => b.replace('No findings.', '```\nNo findings.\n```'), /not a round heading, table/],
+  ['a backtick line that is not a fence', (b) => b.replace('Prose here is allowed', '```a`b'), /not a round heading, table/],
+  ['prose with a pipe', (b) => b.replace('Prose here is allowed', 'Prose | here'), /not a round heading, table/],
+  ['a quote', (b) => b.replace('Prose here is allowed', '> Prose here'), /not a round heading, table/],
+  ['a rule under prose', (b) => b.replace('Prose here is allowed, and <!-- a comment --> is hidden.', 'Prose\n---'), /not a round heading, table/],
+];
+
+test('Reviews record: anything GitHub could render differently from how the check reads it fails', async () => {
+  for (const [name, edit, expected] of RENDER_CASES) {
+    const body = edit(GOOD);
+    assert.notEqual(body, GOOD, `${name}: the edit applies`);
+    const result = await check(body);
+    assert.ok(result.problems.some((p) => expected.test(p)), `${name}: expected ${expected}, got ${JSON.stringify(result.problems)}`);
+  }
+  assert.deepEqual(checkDescription(GOOD), [], 'the good description has no rendering problem');
+  assert.deepEqual(checkDescription('<!-- a -->\n## Reviews\n'), [], 'a comment line is a blank line before the heading');
+  assert.equal(extractReviews('```a`b\n## Reviews\n').count, 1, 'a backtick line with a backtick in its info string opens no fence');
 });
 
 // Each format mistake fails, with a message that names it. Every row edits the good record once.
 const FORMAT_CASES = [
-  ['no section', (b) => b.replace('## Reviews', '## Review'), /no "## Reviews" section/],
   ['two sections', (b) => b.replace('## Checklist', '## Reviews'), /more than one "## Reviews" section/],
   ['rounds out of order', (b) => b.replace('### Round 2', '### Round 3'), /expected Round 2, found Round 3/],
-  ['a round without a heading number', (b) => b.replace('### Round 2', '### Second round'), /unexpected heading/],
+  ['a round heading with more words', (b) => b.replace('### Round 2', '### Round 2 (fixes)'), /unexpected heading/],
+  ['another heading', (b) => b.replace('No findings.', 'No findings.\n\n#### Notes'), /unexpected heading/],
   ['a missing field', (b) => b.replace(/\| Date \| 2026-12-12 \|\n/, ''), /Round 1: .*no Date row/],
   ['an unknown field', (b) => b.replace('| Date | 2026-12-12 |', '| Day | 2026-12-12 |'), /unknown field "Day"/],
   ['a field given twice', (b) => b.replace('| Date | 2026-12-12 |', '| Date | 2026-12-12 |\n| Date | 2026-12-13 |'), /field "Date" given twice/],
-  ['a bad date', (b) => b.replace('| Date | 2026-12-12 |', '| Date | 2026-02-30 |'), /Date must be YYYY-MM-DD/],
+  ['a date that does not exist', (b) => b.replace('| Date | 2026-12-12 |', '| Date | 2026-02-30 |'), /Date must be a real date/],
   ['a reviewer that is not a session id', (b) => b.replace('`cse_01AbCdEfGhIj`', 'fresh session'), /Reviewer must be/],
   ['a range that is not a range', (b) => b.replace(`\`${short(BASE)}..${short(C1)}\``, `\`${short(C1)}\``), /Commits must be a range/],
   ['a CI cell without a run', (b) => b.replace('run 101 on', 'green on'), /CI must read "run <id> on <sha>"/],
@@ -193,18 +254,22 @@ const FORMAT_CASES = [
   ['an issue on a fixed row', (b) => b.replace(`| fixed | \`${short(C2)}\``, `| fixed #12 | \`${short(C2)}\``), /only a filed finding names an issue/],
   ['fixed without a commit', (b) => b.replace(`| fixed | \`${short(C2)}\``, '| fixed | - '), /names its fix commit/],
   ['fixed without a test', (b) => b.replace('`tests/unit.rs :: the_fix_holds`', '-'), /names its test/],
+  ['a test with no name', (b) => b.replace('`tests/unit.rs :: the_fix_holds`', '`tests/unit.rs`'), /names its test as "path :: test name"/],
+  ['a test in a file that holds no tests', (b) => b.replace('`tests/unit.rs :: the_fix_holds`', '`README.md :: the_fix_holds`'), /names its test as "path :: test name"/],
   ['a commit on a row not fixed', (b) => b.replace('| filed #12 | - |', `| filed #12 | ${short(C2)} |`), /only a fixed finding names a fix commit/],
   ['a test on a row not fixed', (b) => b.replace('filed #12 | - | - |', 'filed #12 | - | tests/unit.rs |'), /only a fixed finding names a test/],
   ['a Where that is not path:line', (b) => b.replace('`src/lib.rs:2-3`', '`src/lib.rs`'), /Where must be/],
   ['a Where that climbs out', (b) => b.replace('`src/lib.rs:2-3`', '`../x.rs:2`'), /Where must be/],
+  ['a Where through "."', (b) => b.replace('`src/lib.rs:2-3`', '`src/./lib.rs:2`'), /Where must be/],
   ['a backwards line span', (b) => b.replace('`src/lib.rs:2-3`', '`src/lib.rs:3-2`'), /Where must be/],
   ['findings out of order', (b) => b.replace('| 2 | should-fix |', '| 4 | should-fix |'), /expected 2, found "4"/],
-  ['a short row', (b) => b.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later |'), /needs 7 cells/],
-  ['an unknown table', (b) => b.replace('| # | Severity | Finding | Where | Status | Fix | Test |', '| # | Severity | Finding |'), /unknown table/],
+  ['an unknown table', (b) => b.replace('| # | Severity | Finding | Where | Status | Fix | Test |\n', '| # | Severity | Finding | Where | Status | Fix | Tests |\n'), /unknown table/],
   ['a table without a separator', (b) => b.replace('|---|---|\n| Reviewer | session_', '| Reviewer | session_'), /header row and a separator row/],
+  ['a table outside a round', (b) => b.replace('Open issues: #12', 'Open issues: #12\n\n| Field | Value |\n|---|---|'), /a table outside a round/],
   ['no findings and no table', (b) => b.replace('No findings.', ''), /Round 2: a round lists its findings/],
-  ['no findings and a table', (b) => b.replace('Prose here is allowed.', 'No findings.'), /says "No findings." but lists findings/],
+  ['no findings and a table', (b) => b.replace('Prose here is allowed', 'No findings.\n\nProse here is allowed'), /says "No findings." but lists findings/],
   ['no Open issues line', (b) => b.replace('Open issues: #12', ''), /ends with an "Open issues:" line/],
+  ['two Open issues lines', (b) => b.replace('Open issues: #12', 'Open issues: #12\n\nOpen issues: none'), /more than one "Open issues:" line/],
   ['an Open issues line that is not a list', (b) => b.replace('Open issues: #12', 'Open issues: twelve'), /lists issue numbers/],
   ['an Open issues line before a round', (b) => b.replace('### Round 2', 'Open issues: none\n\n### Round 2'), /comes after the last round/],
 ];
@@ -213,70 +278,116 @@ test('Reviews record: every format mistake fails closed, with a message that nam
   for (const [name, edit, expected] of FORMAT_CASES) {
     const body = edit(GOOD);
     assert.notEqual(body, GOOD, `${name}: the edit applies`);
-    const result = await checkPullRequest({ gh: fakeGitHub({ body }), number: 7 });
+    const result = await check(body);
     assert.ok(result.problems.some((p) => expected.test(p)), `${name}: expected ${expected}, got ${JSON.stringify(result.problems)}`);
   }
+  const noRound = parseReviews('## Reviews\n\nOpen issues: none\n');
+  assert.ok(noRound.problems.some((p) => /no "### Round N" heading/.test(p)));
 });
 
-// Each rule the check enforces against GitHub, one invented or broken citation at a time.
+test('Reviews record: the limits on rounds, findings and size fail the check instead of running long', async () => {
+  const round = (n) => `### Round ${n}\n\n| Field | Value |\n|---|---|\n| Reviewer | cse_01AbCdEfGhIj |\n| Date | 2026-12-12 |\n| Commits | aaaaaaa..aaaaaaa |\n| CI | run 1 on aaaaaaa |\n\nNo findings.\n\n`;
+  const many = `## Reviews\n\n${Array.from({ length: LIMITS.rounds + 1 }, (_, i) => round(i + 1)).join('')}Open issues: none\n`;
+  assert.ok(parseReviews(many).problems.includes(`more than ${LIMITS.rounds} rounds`));
+  const row = (n) => `| ${n} | minor | x | - | open | - | - |`;
+  const table = `| # | Severity | Finding | Where | Status | Fix | Test |\n|---|---|---|---|---|---|---|\n${Array.from({ length: LIMITS.findings + 1 }, (_, i) => row(i + 1)).join('\n')}`;
+  const findings = `## Reviews\n\n${round(1).replace('No findings.', table)}Open issues: none\n`;
+  assert.ok(parseReviews(findings).problems.includes(`more than ${LIMITS.findings} findings`));
+  const huge = await check(`${GOOD}${'x'.repeat(LIMITS.bodyBytes)}`);
+  assert.deepEqual(huge.problems, [`the description is larger than ${LIMITS.bodyBytes} bytes`]);
+  const commits = Array.from({ length: LIMITS.prCommits }, (_, i) => i.toString(16).padStart(40, '0'));
+  const tooMany = await check(GOOD, fakeGitHub({ prCommits: commits }));
+  assert.ok(tooMany.problems.some((p) => /250 or more commits/.test(p)));
+});
+
+// Each rule checked against GitHub, one invented or wrong-kind citation at a time.
+const ROUND_2 = `| Commits | ${short(C1)}..${C3} |`;
+const FIX_1 = `| fixed | \`${short(C2)}\` | \`tests/unit.rs :: the_fix_holds\` |`;
 const VERIFY_CASES = [
-  ['an invented SHA as a range end', (b) => b.replace(`${short(C1)}..${C3}`, `${short(C1)}..deadbee`), {}, /Round 2 Commits: deadbee is not a commit of this pull request/],
+  ['an invented SHA as a range end', (b) => b.replace(ROUND_2, `| Commits | ${short(C1)}..deadbee |`), {}, /Round 2 Commits: deadbee is not a commit of this pull request/],
   ['an invented fix commit', (b) => b.replace(`| fixed | \`${short(C2)}\``, '| fixed | `deadbee`'), {}, /finding 1 Fix: deadbee is not a commit of this pull request/],
   ['an invented SHA for a CI run', (b) => b.replace(`run 103 on ${short(C3)}`, 'run 103 on deadbee'), {}, /Round 2 CI: deadbee is not a commit of this pull request/],
   ['a range start that does not exist', (b) => b.replace(`${short(BASE)}..`, 'cafef00..'), {}, /cafef00 is not a commit in this repository/],
+  ['a branch name that looks like a SHA', (b) => b.replace(`${short(BASE)}..`, 'abcdef1..'), { commits: { abcdef1: BASE } }, /abcdef1 is not a commit in this repository/],
   ['a range start the head does not descend from', (b) => b, { compareBaseOff: true }, /is not a commit of this pull request or a base it starts from/],
-  ['a backwards range', (b) => b.replace(`${short(C1)}..${C3}`, `${C3}..${short(C1)}`), {}, /is not a range/],
-  ['a commit no round covers', (b) => b.replace(`${short(C1)}..${C3}`, `${short(C2)}..${C3}`), {}, /no round covers 1 commit\(s\) of this pull request: 2222222/],
+  ['an ambiguous prefix', (b) => b, { prCommits: [C1, `${short(C1)}${'a'.repeat(33)}`, C2, C3] }, /1111111 matches more than one commit/],
+  ['a backwards range', (b) => b.replace(ROUND_2, `| Commits | ${C3}..${short(C1)} |`), {}, /is not a range/],
+  ['a round that does not start where the last ended', (b) => b.replace(ROUND_2, `| Commits | ${short(BASE)}..${C3} |`), {}, /Round 2 Commits: starts at bbbbbbb, but Round 1 ended at 1111111/],
+  ['a commit no round covers', (b) => b.replace(ROUND_2, `| Commits | ${short(C2)}..${C3} |`), {}, /no round covers 1 commit\(s\) of this pull request: 2222222/],
   ['a CI run that does not exist', (b) => b.replace('run 103 on', 'run 999 on'), {}, /run 999 does not exist/],
+  ['a CI run from another workflow', (b) => b.replace('run 101 on', 'run 105 on'), {}, /run 105 is \.github\/workflows\/check-messages\.yml on pull_request, not the build and test pipeline/],
+  ['a CI run from a push', (b) => b.replace('run 101 on', 'run 106 on'), {}, /run 106 is \.github\/workflows\/ci\.yml on push/],
   ['a CI run on another SHA', (b) => b.replace(`run 103 on ${short(C3)}`, `run 101 on ${short(C3)}`), {}, /run 101 ran on 1111111, not 3333333/],
   ['a CI run that failed', (b) => b.replace('run 103 on', 'run 104 on'), {}, /run 104 did not succeed \(completed, failure\)/],
-  ['a CI run not on the round\'s last commit', (b) => b.replace(`| ${short(C1)}..${C3} |`, `| ${short(C1)}..${short(C2)} |`), { extraRound: true }, /the round's last commit is 2222222/],
-  ['the head CI failed', (b) => b, { headCheck: { id: 9, name: 'check-messages', status: 'completed', conclusion: 'failure' } }, /"check-messages" concluded failure/],
-  ['the head CI still running', (b) => b, { headCheck: { id: 9, name: 'verify-atomic-commit-and-tests', status: 'in_progress', conclusion: null } }, /has not finished \(in_progress\)/],
-  ['no CI on the head', (b) => b, { noChecks: true }, /no CI has run on the head/],
-  ['a Where file that does not exist', (b) => b.replace('`src/lib.rs:2-3`', '`src/gone.rs:2`'), {}, /src\/gone\.rs does not exist at 1111111/],
+  ["a CI run not on the round's last commit", (b) => b.replace(`run 103 on ${short(C3)}`, `run 101 on ${short(C1)}`), {}, /the run is on 1111111, but the round's last commit is 3333333/],
+  ['a Where file that does not exist', (b) => b.replace('`src/lib.rs:2-3`', '`src/gone.rs:2`'), {}, /src\/gone\.rs is not a file at 1111111/],
+  ['a Where that is a directory', (b) => b.replace('`src/lib.rs:2-3`', '`src:1`'), {}, /src is not a file at 1111111/],
   ['a Where line past the end', (b) => b.replace('`src/lib.rs:2-3`', '`src/lib.rs:2-4`'), {}, /has 3 lines at 1111111, so line 4 does not exist/],
-  ['a test file missing at the head', (b) => b.replace('tests/unit.rs :: the_fix_holds', 'tests/gone.rs :: the_fix_holds'), {}, /test file tests\/gone\.rs does not exist at the head/],
+  ['a fix inside the reviewed commits', (b) => b.replace(`| fixed | \`${short(C2)}\``, `| fixed | \`${short(C1)}\``), {}, /finding 1 Fix: 1111111 does not come after the round's last commit 1111111/],
+  ['a test file missing at the head', (b) => b.replace('tests/unit.rs :: the_fix_holds', 'tests/gone.rs :: the_fix_holds'), {}, /test file tests\/gone\.rs is not a file at the head/],
   ['a test name the file does not define', (b) => b.replace(':: the_fix_holds', ':: the_fix_hold'), {}, /defines no test "the_fix_hold"/],
-  ['a Rust name that is only mentioned', (b) => b.replace(':: the_fix_holds', ':: helper_two'), { files: { [`${C3}:tests/unit.rs`]: '// helper_two is gone\nfn the_fix_holds() {}\n' } }, /defines no test "helper_two"/],
+  ['a Rust function that is not a test', (b) => b.replace(':: the_fix_holds', ':: helper'), {}, /defines no test "helper"/],
   ['an issue that does not exist', (b) => b.replace('filed #12', 'filed #99'), {}, /issue #99 does not exist/],
-  ['a pull request cited as an issue', (b) => b.replace('Open issues: #12', 'Open issues: #12, #13'), {}, /#13 is a pull request, not an issue/],
-  ['a must-fix still open', (b) => b.replace(`| fixed | \`${short(C2)}\` | \`tests/unit.rs :: the_fix_holds\` |`, '| open | - | - |'), {}, /finding 1: a must-fix finding is still open/],
+  ['a pull request filed as an issue', (b) => b.replace('filed #12', 'filed #13'), {}, /#13 is a pull request, not an issue/],
+  ['a pull request in Open issues', (b) => b.replace('Open issues: #12', 'Open issues: #12, #13'), {}, /Open issues: #13 is a pull request, not an issue/],
+  ['a closed issue in Open issues', (b) => b.replace('Open issues: #12', 'Open issues: #12, #14'), {}, /Open issues: #14 is closed, not open/],
+  ['a filed issue left out of Open issues', (b) => b.replace('Open issues: #12', 'Open issues: none'), {}, /#12 is open but not listed in "Open issues:"/],
+  ['a must-fix still open', (b) => b.replace(FIX_1, '| open | - | - |'), {}, /finding 1: a must-fix finding is still open/],
   ['a should-fix still open', (b) => b.replace(`| fixed | ${short(C3)} | tests/ui.test.mjs :: the page shows it |`, '| open | - | - |'), {}, /finding 2: a should-fix finding is still open/],
+  ['a minor open on a bug-fix pull request', (b) => b.replace('| filed #12 | - | - |', '| open | - | - |').replace('Open issues: #12', 'Open issues: none'), { title: '(fix) A bug' }, /finding 3: a minor finding is still open, and a bug-fix pull request fixes every finding/],
+  ['a head that is not a commit of the pull request', (b) => b, { prCommits: [C1, C2] }, /the head 3333333 is not among the pull request's commits/],
 ];
 
-test('Reviews record: each citation that does not match GitHub fails the check', async () => {
+test('Reviews record: each citation that does not match GitHub, or is the wrong kind, fails the check', async () => {
   for (const [name, edit, opts, expected] of VERIFY_CASES) {
-    let body = edit(GOOD);
-    const overrides = {};
-    if (opts.headCheck) overrides.checks = { [C3]: [...(await fakeGitHub().checkRuns(C3)), opts.headCheck] };
-    if (opts.noChecks) overrides.checks = {};
-    if (opts.files) overrides.extraFiles = opts.files;
-    if (opts.extraRound) body = body.replace('Open issues: #12', `### Round 3\n| Field | Value |\n|---|---|\n| Reviewer | cse_01AbCdEfGhIj |\n| Date | 2026-12-12 |\n| Commits | ${short(C2)}..${short(C3)} |\n| CI | run 103 on ${short(C3)} |\n\nNo findings.\n\nOpen issues: #12`);
+    const body = edit(GOOD);
+    const { compareBaseOff, title, ...overrides } = opts;
     const gh = fakeGitHub(overrides);
-    if (opts.compareBaseOff) {
+    if (compareBaseOff) {
       const original = gh.compare.bind(gh);
       gh.compare = async (from, to) => (from === BASE ? { status: 'diverged', commits: [] } : original(from, to));
     }
-    const { problems } = await check(body, gh);
+    const { problems } = await check(body, gh, title);
     assert.ok(problems.some((p) => expected.test(p)), `${name}: expected ${expected}, got ${JSON.stringify(problems)}`);
   }
 });
 
-test('Reviews record: a minor finding left open, or a must-fix filed instead of fixed, is a note and not a failure', async () => {
-  const minorOpen = GOOD.replace('| 3 | minor | Later | - | filed #12 | - | - |', '| 3 | minor | Later | - | open | - | - |');
-  let result = await check(minorOpen);
+test('Reviews record: on a standard pull request a minor left open, or a must-fix filed, is a note and not a failure', async () => {
+  let result = await check(GOOD.replace('| filed #12 | - | - |', '| open | - | - |').replace('Open issues: #12', 'Open issues: none'));
   assert.deepEqual(result.problems, []);
   assert.match(result.notes.join('\n'), /finding 3: a minor finding is still open/);
-  const mustFiled = GOOD.replace(`| fixed | \`${short(C2)}\` | \`tests/unit.rs :: the_fix_holds\` |`, '| filed #12 | - | - |');
-  result = await check(mustFiled);
+  result = await check(GOOD.replace(FIX_1, '| filed #12 | - | - |'));
   assert.deepEqual(result.problems, []);
   assert.match(result.notes.join('\n'), /a must-fix finding was filed as #12 instead of fixed here; only the maintainer can decide that/);
+  result = await check(GOOD.replace('Open issues: #12', 'Open issues: none'), fakeGitHub({ issues: { 12: { number: 12, state: 'closed' } } }));
+  assert.deepEqual(result.problems, [], 'a filed issue that is already closed need not be listed');
+  result = await check(GOOD, fakeGitHub(), '(security) A hole');
+  assert.match(result.notes.join('\n'), /a minor finding was filed as #12/, 'on a bug-fix pull request even a filed minor is named');
 });
 
-test('Reviews record: the head CI is judged by the newest run of each name, leaving this check out, and waited for only when the record holds', async () => {
-  const runs = latestPerName((await fakeGitHub().checkRuns(C3)));
-  assert.deepEqual(runs.map((r) => [r.name, r.conclusion]).sort(), [['check-messages', 'success'], ['verify-atomic-commit-and-tests', 'success']]);
+test('Reviews record: the head CI is judged per workflow file and per app, newest run first, leaving this check out', () => {
+  const judge = (runs, checks = []) => judgeHeadCi(runs, checks, C3);
+  const green = [run(1, CI_WORKFLOW, C3), run(2, CHECK_MESSAGES, C3)];
+  assert.deepEqual(judge(green), { problems: [], done: true });
+  assert.deepEqual(judge([...green, run(3, SELF_WORKFLOW, C3, null, 'pull_request_target', 'in_progress')]).problems, [], 'this check is left out');
+  assert.deepEqual(judge([run(0, CI_WORKFLOW, C3, 'failure'), ...green]).problems, [], 'a newer run replaces an older failure');
+  assert.match(judge([...green, run(9, CI_WORKFLOW, C3, 'failure')]).problems.join(), /ci\.yml concluded failure/, 'a newer failure counts');
+  let r = judge([run(2, CHECK_MESSAGES, C3), run(4, '.github/workflows/evil.yml', C3)]);
+  assert.match(r.problems.join(), /ci\.yml has not run/, 'another workflow cannot stand in for the build, whatever its jobs are named');
+  assert.equal(r.done, false);
+  r = judge([run(1, CI_WORKFLOW, C3, null, 'pull_request', 'in_progress'), run(2, CHECK_MESSAGES, C3)]);
+  assert.match(r.problems.join(), /ci\.yml has not finished \(in_progress\)/);
+  assert.equal(r.done, false);
+  assert.match(judge([run(1, CI_WORKFLOW, C3, 'success', 'push'), run(2, CHECK_MESSAGES, C3)]).problems.join(), /a push run, not the pull request's/);
+  assert.match(judge([run(1, `${CI_WORKFLOW}@refs/heads/x`, C3, 'cancelled'), run(2, CHECK_MESSAGES, C3)]).problems.join(), /ci\.yml concluded cancelled/, 'a ref after the path is dropped');
+  const codeql = (id, conclusion) => ({ id, name: 'CodeQL', app: { slug: 'github-advanced-security' }, status: 'completed', conclusion });
+  assert.match(judge(green, [codeql(1, 'success'), codeql(2, 'failure')]).problems.join(), /github-advanced-security\/CodeQL concluded failure/);
+  const actionsJob = { id: 5, name: 'x', app: { slug: 'github-actions' }, status: 'in_progress' };
+  assert.deepEqual(judge(green, [codeql(2, 'success'), codeql(1, 'failure'), actionsJob]).problems, [], 'Actions check runs are judged by their workflow');
+  assert.deepEqual(EXPECTED_WORKFLOWS, [CI_WORKFLOW, CHECK_MESSAGES]);
+});
+
+test('Reviews record: the check waits for the head CI only when the record holds, and gives up at the deadline', async () => {
   let waited = 0;
   const waitForCi = async () => {
     waited += 1;
@@ -287,89 +398,171 @@ test('Reviews record: the head CI is judged by the newest run of each name, leav
   await verifyReviews(parseReviews(good.replace('run 103', 'run 999')), pr, fakeGitHub(), { waitForCi });
   await verifyReviews(parseReviews(good.replace('Open issues: #12', '')), pr, fakeGitHub(), { waitForCi });
   assert.equal(waited, 1, 'a record with a problem, from GitHub or from the format, does not wait');
+
+  // The waiter looks again after each sleep until the CI is done, with fresh answers each time.
+  let clock = 0;
+  const sleeps = [];
+  const opts = {
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    everyMs: 1000,
+  };
+  const sequence = [[run(1, CI_WORKFLOW, C3, null, 'pull_request', 'in_progress')], [run(1, CI_WORKFLOW, C3), run(2, CHECK_MESSAGES, C3)]];
+  const gh = fakeGitHub();
+  gh.workflowRuns = async () => sequence[Math.min(gh.forgot - 1, sequence.length - 1)];
+  gh.checkRuns = async () => [];
+  assert.equal(await ciWaiter(gh, C3, 10, opts)(), true);
+  assert.deepEqual(sleeps, [1000]);
+  assert.equal(gh.forgot, 2, 'each look drops the cached CI answers');
+  const stuck = fakeGitHub();
+  stuck.workflowRuns = async () => [run(1, CI_WORKFLOW, C3, null, 'pull_request', 'queued')];
+  clock = 0;
+  sleeps.length = 0;
+  assert.equal(await ciWaiter(stuck, C3, 0.05, opts)(), false, 'it stops at the deadline');
+  assert.equal(sleeps.length, 3);
+  sleeps.length = 0;
+  assert.equal(await ciWaiter(stuck, C3, 0, opts)(), false, 'a zero wait looks once');
+  assert.equal(sleeps.length, 0);
 });
 
-test('Reviews record: test names are matched as definitions, not anywhere in the file', () => {
-  assert.ok(definesTest('a.rs', 'fn first() {}\nasync fn the_test() {}', 'the_test'));
-  assert.ok(definesTest('a.rs', 'fn generic<T>() {}', 'generic'));
-  assert.ok(!definesTest('a.rs', '// the_test\nfn the_test_two() {}', 'the_test'));
+test('Reviews record: test names are matched as test definitions, not anywhere in the file', () => {
+  assert.ok(definesTest('a.rs', '#[test]\nfn the_test() {}', 'the_test'));
+  assert.ok(definesTest('a.rs', '#[tokio::test]\n#[ignore]\n// slow\npub async fn the_test() {}', 'the_test'));
+  assert.ok(definesTest('a.rs', '#[test]\nfn generic<T>() {}', 'generic'));
+  assert.ok(!definesTest('a.rs', 'fn the_test() {}', 'the_test'), 'a function without #[test] is not a test');
+  assert.ok(!definesTest('a.rs', '#[test]\nfn other() {}\nfn the_test() {}', 'the_test'));
+  assert.ok(!definesTest('a.rs', '// the_test\n#[test]\nfn the_test_two() {}', 'the_test'));
   assert.ok(definesTest('a.test.mjs', "test('it works (twice)', () => {})", 'it works (twice)'));
-  assert.ok(definesTest('a.test.mjs', 'test(`backticks`, () => {})', 'backticks'));
+  assert.ok(definesTest('a.test.mjs', 'it(`backticks`, () => {})', 'backticks'));
   assert.ok(!definesTest('a.test.mjs', "// it works\ntest('it works too', () => {})", 'it works'));
-  assert.ok(definesTest('notes.md', 'some name', 'some name'));
+  assert.ok(!definesTest('notes.md', 'some name', 'some name'), 'only test files hold tests');
 });
 
-test('Reviews record: the snapshot hashes the exact section and its fence cannot be closed by the text', () => {
+test('Reviews record: the snapshot comes from the event, hashes exactly, and cannot be closed by the text', () => {
   const section = extractReviews(GOOD).text;
   const { sha256, fence } = snapshot(section);
-  assert.equal(sha256, crypto.createHash('sha256').update(Buffer.from(section, 'utf8')).digest('hex'));
-  assert.equal(fence, '````', 'one backtick longer than the longest run in the text');
-  const out = report({ pr, section, problems: ['a `` problem ```` here'], notes: [] });
-  assert.match(out, /FAIL: 1 problem/);
-  assert.ok(out.includes(`SHA-256: \`${sha256}\``));
-  assert.ok(out.includes('`````\n- a `` problem ```` here\n`````'), 'problems sit in a fence longer than anything in them');
+  const hash = (t) => crypto.createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex');
+  assert.equal(sha256, hash(section));
+  assert.equal(fence, '```', 'one backtick longer than the longest run in the text, and at least three');
+  assert.equal(snapshot('a ```` b').fence, '`````');
+  const before = GOOD.replace('No findings.', 'No findings at all.');
+  const out = snapshotEvent({ action: 'edited', pull_request: { number: 7, body: GOOD, head: { sha: C3 } }, changes: { body: { from: before } } });
+  assert.ok(out.includes(`Description SHA-256: \`${hash(GOOD)}\``));
+  assert.ok(out.includes(`Reviews section SHA-256: \`${sha256}\``));
   assert.ok(out.includes(`${fence}text\n${section.slice(0, -1)}\n${fence}`), 'the snapshot holds the section text');
-  assert.ok(!report({ pr, section, problems: [], notes: [] }, { includeText: false }).includes('### Round 1'), 'the verify step repeats only the hash');
+  assert.ok(out.includes(`replaced a description with SHA-256 \`${hash(before)}\`, whose Reviews section had SHA-256 \`${hash(extractReviews(before).text)}\``));
+  assert.match(snapshotEvent({ action: 'opened', pull_request: { number: 7, body: null, head: { sha: 'x; y' } } }), /has no `## Reviews` section/);
+  assert.ok(!snapshotEvent({ action: 'opened\n::error::x', pull_request: { number: 7, body: '', head: { sha: C3 } } }).includes('::error'), 'event fields are cleaned');
+
+  const rep = report({ pr, section, problems: ['a `` problem ```` here'], notes: [] });
+  assert.match(rep, /FAIL: 1 problem/);
+  assert.ok(rep.includes(`SHA-256 as checked: \`${sha256}\``));
+  assert.ok(rep.includes('`````\n- a `` problem ```` here\n`````'), 'problems sit in a fence longer than anything in them');
   assert.match(report({ pr, section: null, problems: ['x'], notes: [] }), /has no `## Reviews` section/);
 });
 
-test('Reviews record: the REST client only GETs, encodes every path part, and refuses unsafe paths and refs', async () => {
+test('Reviews record: untrusted text prints with workflow commands switched off around it', () => {
+  const out = [];
+  printSafely('::error::injected', { write: (s) => out.push(s), actions: true, token: 'tok' });
+  assert.deepEqual(out, ['::stop-commands::tok\n', '::error::injected\n', '::tok::\n']);
+  out.length = 0;
+  printSafely('plain', { write: (s) => out.push(s), actions: false });
+  assert.deepEqual(out, ['plain\n']);
+});
+
+test('Reviews record: the REST client only GETs, encodes every path part, reads only files, and keeps to a budget', async () => {
   const seen = [];
+  const answers = {
+    'contents/dir/a%20b.rs': { type: 'file', encoding: 'base64', content: Buffer.from('one\ntwo\n').toString('base64') },
+    'contents/src?': [{ name: 'lib.rs' }],
+    'contents/link': { type: 'symlink', target: '../x' },
+    'contents/big.rs': { type: 'file', encoding: 'none', content: '' },
+  };
   const fetchImpl = async (url, init) => {
     seen.push({ url, init });
     if (url.includes('/issues/404')) return { status: 404, ok: false };
-    return { status: 200, ok: true, json: async () => ({ sha: C1, check_runs: [], commits: [], status: 'ahead' }), text: async () => 'body' };
+    if (init.headers.Accept === 'application/vnd.github.raw') return { status: 200, ok: true, text: async () => 'raw text' };
+    const key = Object.keys(answers).find((k) => url.includes(k));
+    return { status: 200, ok: true, json: async () => answers[key] ?? { sha: C1, check_runs: [], workflow_runs: [], commits: [], status: 'ahead' } };
   };
   const gh = makeGitHub({ token: 't0k', repo: 'o/r', fetchImpl });
-  assert.equal(await gh.fileAt('dir/a b.rs', C3), 'body');
-  assert.ok(seen[0].url.endsWith(`/repos/o/r/contents/dir/a%20b.rs?ref=${C3}`));
-  assert.equal(seen[0].init.headers.Accept, 'application/vnd.github.raw', 'files come from the contents API at the SHA, never code search');
-  assert.equal(seen[0].init.method, undefined, 'GET only');
+  assert.equal(await gh.fileAt('dir/a b.rs', C3), 'one\ntwo\n');
+  assert.ok(seen[0].url.endsWith(`/repos/o/r/contents/dir/a%20b.rs?ref=${C3}`), 'files come from the contents API at the SHA, never code search');
+  assert.equal(await gh.fileAt('src', C3), null, 'a directory is not a file');
+  assert.equal(await gh.fileAt('link', C3), null, 'a link is not a file');
+  assert.equal(await gh.fileAt('big.rs', C3), 'raw text', 'a file over 1 MB is read raw');
   assert.equal(await gh.fileAt('../etc/passwd', C3), null);
+  assert.equal(await gh.fileAt('a/./b.rs', C3), null);
   assert.equal(await gh.fileAt('a.rs', 'main'), null, 'only a full SHA, never a branch name');
   assert.equal(await gh.commit('main'), null);
   assert.equal(await gh.run('1; rm -rf /'), null);
   assert.equal(await gh.issue(404), null, '404 is "does not exist"');
   const count = seen.length;
   await gh.fileAt('dir/a b.rs', C3);
+  await gh.fileAt('big.rs', C3);
   assert.equal(seen.length, count, 'answers are cached');
-  assert.ok(seen.every((s) => !s.url.includes('/search/')));
+  assert.ok(seen.every((s) => s.init.method === 'GET' && !s.url.includes('/search/')));
+
+  const calls = gh.calls;
+  await gh.workflowRuns(C3);
+  await gh.checkRuns(C3);
+  assert.equal(gh.calls, calls, 'looking at CI while waiting is not counted against the budget');
+  const before = seen.length;
+  gh.forgetCi();
+  await gh.workflowRuns(C3);
+  assert.equal(seen.length, before + 1, 'after forgetCi the CI answers are fetched again');
+
   assert.throws(() => makeGitHub({ token: 't', repo: 'not a repo' }));
   const failing = makeGitHub({ token: 't', repo: 'o/r', fetchImpl: async () => ({ status: 500, ok: false }) });
   await assert.rejects(() => failing.issue(1), /GitHub answered 500/, 'an API failure fails the check, it does not pass it');
+  const busy = makeGitHub({ token: 't', repo: 'o/r', fetchImpl: async () => ({ status: 200, ok: true, json: async () => ({}) }) });
+  for (let n = 1; n <= LIMITS.apiCalls; n += 1) await busy.issue(n);
+  await assert.rejects(() => busy.issue(LIMITS.apiCalls + 1), /more than 800 API calls/);
 });
 
 test('Reviews record: the workflow runs from the base branch with a read-only token and never runs pull request code', () => {
   const wf = fs.readFileSync('.github/workflows/verify-reviews.yml', 'utf8');
-  assert.match(wf, /^on:\r?\n  pull_request_target:\r?\n    types: \[opened, edited, synchronize, reopened\]\r?$/m);
-  assert.doesNotMatch(wf, /^\s+pull_request:/m, 'never the pull_request event, which runs the branch\'s own copy');
+  assert.match(wf, /^on:\r?\n.*\r?\n  pull_request_target:\r?\n    types: \[opened, edited, synchronize, reopened\]\r?$/m);
+  assert.doesNotMatch(wf, /^\s+pull_request:/m, "never the pull_request event, which runs the branch's own copy");
   const perms = wf.match(/^permissions:\r?\n((?: {2}.+\r?\n)+)/m)[1];
   for (const line of perms.trim().split(/\r?\n/)) assert.match(line.trim(), /^[a-z-]+: read$/, `read-only: ${line.trim()}`);
   assert.doesNotMatch(wf, /write/);
-  assert.match(wf, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/, 'checks out the base commit');
-  assert.doesNotMatch(wf, /head\.sha|head\.ref|head_ref|refs\/pull|merge_commit/, 'never the pull request\'s code');
-  assert.match(wf, /persist-credentials: false/);
+  assert.equal([...wf.matchAll(/ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/g)].length, 2, 'both jobs check out the base commit');
+  assert.equal([...wf.matchAll(/persist-credentials: false/g)].length, 2);
+  assert.doesNotMatch(wf, /head\.sha|head\.ref|head_ref|refs\/pull|merge_commit/, "never the pull request's code");
   assert.doesNotMatch(wf, /run:.*\$\{\{/, 'no expression in a run line');
   assert.doesNotMatch(wf, /npm (ci|install)|cargo|npx/, 'builds and installs nothing');
-  assert.match(wf, new RegExp(`^  ${SELF_CHECK}:\\r?$`, 'm'), 'the job name is the check the script leaves out of the head CI');
-  const uses = [...wf.matchAll(/uses: (\S+)/g)].map((m) => m[1]);
+  const uses = [...new Set([...wf.matchAll(/uses: (\S+)/g)].map((m) => m[1]))];
   assert.deepEqual(uses, ['actions/checkout@v7', 'actions/setup-node@v7'], 'no action the other workflows do not already use');
-  const steps = wf.split('- name: ').slice(1).map((s) => s.split(/\r?\n/)[0]);
-  assert.deepEqual(steps.slice(2), ['Snapshot the Reviews section', 'Verify the Reviews record against GitHub'], 'the snapshot is taken before the wait');
+  const jobs = wf.split(/^ {2}(?=[a-z-]+:\r?$)/m).slice(1);
+  assert.equal(jobs.length, 2);
+  const [snapshotJob, verifyJob] = jobs;
+  assert.match(snapshotJob, /^snapshot-reviews:/);
+  assert.doesNotMatch(snapshotJob, /concurrency|GITHUB_TOKEN/, 'the snapshot job is never cancelled by a newer run and makes no API call');
+  assert.match(snapshotJob, /run: node scripts\/verify-reviews\.mjs --snapshot\r?$/m);
+  assert.match(verifyJob, /^verify-reviews:/, 'the check is named verify-reviews');
+  assert.match(verifyJob, /cancel-in-progress: true/);
+  assert.match(verifyJob, /run: node scripts\/verify-reviews\.mjs\r?$/m);
+  assert.equal(SELF_WORKFLOW, '.github/workflows/verify-reviews.yml', 'the head CI leaves out this file');
 
   const script = fs.readFileSync('scripts/verify-reviews.mjs', 'utf8');
   assert.doesNotMatch(script, /child_process|\beval\(|new Function|import\(/, 'the script runs nothing and evaluates nothing');
+  assert.doesNotMatch(script, /'(POST|PUT|PATCH|DELETE)'/, 'the client sends GET only');
   assert.match(script, /::stop-commands::/, 'workflow commands are off while untrusted text prints');
   assert.deepEqual(FINDING_COLUMNS, ['#', 'Severity', 'Finding', 'Where', 'Status', 'Fix', 'Test']);
 });
 
 test('Reviews record: the format document, the review skill and the agent rules point at the check', () => {
   const doc = fs.readFileSync('documentation/REVIEWS_RECORD.md', 'utf8');
-  for (const part of ['| # | Severity | Finding | Where | Status | Fix | Test |', 'Open issues:', 'pull_request_target', 'not a required status check', 'cannot check']) {
+  for (const part of ['| # | Severity | Finding | Where | Status | Fix | Test |', 'Open issues:', 'pull_request_target', 'not a required status check', 'cannot check', 'snapshot-reviews']) {
     assert.ok(doc.includes(part), `REVIEWS_RECORD.md has: ${part}`);
   }
-  // The example in the document parses with no format problem.
-  const example = doc.match(/```markdown\r?\n([\s\S]*?)```/)[1];
+  // The example in the document has no format or rendering problem.
+  const example = doc.match(/````markdown\r?\n([\s\S]*?)````/)[1];
+  assert.deepEqual(checkDescription(example), []);
   assert.deepEqual(parseReviews(extractReviews(example).text).problems, []);
   for (const file of ['AGENTS.md', '.claude/skills/review-pr/SKILL.md', '.github/pull_request_template.md']) {
     assert.match(fs.readFileSync(file, 'utf8'), /REVIEWS_RECORD\.md/, `${file} points at the format`);

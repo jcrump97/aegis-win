@@ -4,10 +4,10 @@ name: AegisWin Reviews Record Check
 # (scripts/verify-reviews.mjs, format in documentation/REVIEWS_RECORD.md).
 #
 # pull_request_target runs this file and the script as they are on the base branch, so a pull request
-# cannot change the rules it is checked by. The job checks out the base commit only and never fetches,
-# builds or runs the pull request's code: it reads the pull request through the REST API. The token is
-# read-only. The description is untrusted text and reaches the script only through the API, never
-# through an expression in a run line.
+# cannot change the rules it is checked by. Each job checks out the base commit only and never fetches,
+# builds or runs the pull request's code: the script reads the description and title from the event
+# file and the rest through the REST API. The token is read-only. The description is untrusted text and
+# never reaches a run line through an expression.
 permissions:
   contents: read
   pull-requests: read
@@ -16,15 +16,36 @@ permissions:
   checks: read
 
 on:
+  # No branch filter: a pull request stacked on another branch is checked by that branch's copy.
   pull_request_target:
     types: [opened, edited, synchronize, reopened]
 
 jobs:
+  # Every event gets its own snapshot of the section (SHA-256 and text) in its job summary. This job has
+  # no concurrency group, so a newer edit never cancels it, and it makes no API call.
+  snapshot-reviews:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the base commit (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Snapshot the Reviews section
+        run: node scripts/verify-reviews.mjs --snapshot
+
   verify-reviews:
     runs-on: ubuntu-latest
     # The check waits for the head's other CI to finish, so it can say whether it is green.
     timeout-minutes: 75
-    # A newer edit or push cancels an older run; the older run's snapshot (step one) is already recorded.
+    # A newer edit or push replaces an older run, so the check shown is always for the newest description.
     concurrency:
       group: verify-reviews-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -40,17 +61,8 @@ jobs:
         with:
           node-version: '20'
 
-      # Step one records the section (SHA-256 and text) in the job summary before any wait, so every
-      # run leaves a snapshot even when a later edit cancels it.
-      - name: Snapshot the Reviews section
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REVIEWS_BODY_FILE: ${{ runner.temp }}/pr-description.md
-        run: node scripts/verify-reviews.mjs --snapshot-out "$REVIEWS_BODY_FILE"
-
       - name: Verify the Reviews record against GitHub
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          REVIEWS_BODY_FILE: ${{ runner.temp }}/pr-description.md
           REVIEWS_CI_WAIT_MINUTES: '60'
-        run: node scripts/verify-reviews.mjs --body-file "$REVIEWS_BODY_FILE"
+        run: node scripts/verify-reviews.mjs

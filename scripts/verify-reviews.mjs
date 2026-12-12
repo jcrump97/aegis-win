@@ -1,86 +1,188 @@
 #!/usr/bin/env node
 /**
  * Checks the `## Reviews` section of a pull request description against GitHub itself, so a review
- * record cannot cite commits, tests, CI runs, lines or issues that do not exist. The format it reads
- * is in documentation/REVIEWS_RECORD.md.
+ * record cannot cite commits, tests, CI runs, lines or issues that do not exist, or that are not what
+ * the record says they are. The format it reads is in documentation/REVIEWS_RECORD.md.
  *
  * CI (.github/workflows/verify-reviews.yml) runs it on `pull_request_target`, from the base branch,
- * with a read-only token. It never checks out, builds or runs the pull request's code: everything it
- * knows about the pull request comes from the REST API (`contents` at a SHA, never code search).
- * The description and every file it reads are untrusted text: they are parsed, never evaluated, and
- * never reach a shell.
+ * with a read-only token. It never checks out, builds or runs the pull request's code: it reads the
+ * description and title from the event, and everything else through the REST API (`contents` at a
+ * SHA, never code search). The description and every file it reads are untrusted text: they are
+ * parsed, never evaluated, and never reach a shell.
  *
- *   node scripts/verify-reviews.mjs                       # in CI: reads GITHUB_EVENT_PATH
- *   node scripts/verify-reviews.mjs --pr 150              # locally: the PR's live description
- *   node scripts/verify-reviews.mjs --pr 150 --body-file x.md   # locally: that text as the description
+ * The format is strict on purpose. People read the description as GitHub renders it, so anything that
+ * could render differently from how this script reads it (HTML, a heading in another form, a table row
+ * without its pipes, an indented line) is refused rather than guessed at.
  *
- * Every run writes a snapshot of the section (its SHA-256 and the text) into the job summary, so an
- * edit made after a run leaves a trace in the run history.
+ *   node scripts/verify-reviews.mjs --snapshot        # CI job one: the event's section, hashed, to the summary
+ *   node scripts/verify-reviews.mjs                   # CI job two: check the event's description
+ *   node scripts/verify-reviews.mjs --pr 150 [--body-file x.md]   # locally, against the live pull request
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const SEVERITIES = ['must-fix', 'should-fix', 'minor'];
-export const STATUSES = ['fixed', 'filed', 'open'];
 export const FIELDS = ['Reviewer', 'Date', 'Commits', 'CI'];
 export const FINDING_COLUMNS = ['#', 'Severity', 'Finding', 'Where', 'Status', 'Fix', 'Test'];
-/** The check run this workflow creates, left out when the head's CI is judged. */
-export const SELF_CHECK = 'verify-reviews';
+/** The workflow a round's CI run must come from: the build and test pipeline. */
+export const CI_WORKFLOW = '.github/workflows/ci.yml';
+/** The workflows the head must have run, and passed, on its pull request. */
+export const EXPECTED_WORKFLOWS = ['.github/workflows/ci.yml', '.github/workflows/check-messages.yml'];
+/** This check's own workflow, left out when the head's CI is judged. */
+export const SELF_WORKFLOW = '.github/workflows/verify-reviews.yml';
+export const BUG_FIX_TAGS = ['fix', 'security'];
+export const TEST_FILE = /\.(rs|mjs|cjs|js|ts|tsx)$/;
 const OK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
-const LIMITS = { bodyBytes: 256 * 1024, rounds: 50, findings: 300, prCommits: 250 };
+export const LIMITS = { bodyBytes: 256 * 1024, rounds: 30, findings: 100, prCommits: 250, apiCalls: 800 };
 
 const SHA = /^[0-9a-f]{7,40}$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
 const SAFE_PATH = /^[A-Za-z0-9_@+.\- ]+(\/[A-Za-z0-9_@+.\- ]+)*$/;
 /** A repository-relative path: plain characters, no empty, "." or ".." part. */
-const safePath = (p) => SAFE_PATH.test(p) && !p.split('/').some((part) => part === '.' || part === '..');
+export const safePath = (p) => SAFE_PATH.test(p) && !p.split('/').some((part) => part === '.' || part === '..');
+const workflowPath = (run) => String(run?.path ?? '').replace(/@.*$/, '');
 
-// ---------------------------------------------------------------- parsing (pure, no network)
+// ---------------------------------------------------------------- Markdown, read the way GitHub renders it
 
-/** Splits text into lines, remembering which sit inside a fenced code block. */
+const fenceOpen = (line) => {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  // A backtick fence's info string may not hold a backtick; such a line is not a fence.
+  return m && !(m[1][0] === '`' && m[2].includes('`')) ? m[1] : null;
+};
+const fenceCloses = (line, fence) => {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  return Boolean(m && m[1][0] === fence[0] && m[1].length >= fence.length);
+};
+
+/**
+ * The description with every HTML comment outside a fenced code block turned into spaces (line breaks
+ * kept), so the parser sees what GitHub shows: a comment hides its text, and the spaces keep a line
+ * that began with a comment from becoming a heading or a fence.
+ */
+export function stripComments(text) {
+  const out = [];
+  let fence = null;
+  let inComment = false;
+  for (const line of text.split('\n')) {
+    if (fence !== null) {
+      if (fenceCloses(line, fence)) fence = null;
+      out.push(line);
+      continue;
+    }
+    let rest = line;
+    let done = '';
+    if (inComment) {
+      const end = rest.indexOf('-->');
+      if (end < 0) {
+        out.push(' '.repeat(rest.length));
+        continue;
+      }
+      done = ' '.repeat(end + 3);
+      rest = rest.slice(end + 3);
+      inComment = false;
+    } else if (fenceOpen(line)) {
+      fence = fenceOpen(line);
+      out.push(line);
+      continue;
+    }
+    for (;;) {
+      const start = rest.indexOf('<!--');
+      if (start < 0) break;
+      const end = rest.indexOf('-->', start + 4);
+      if (end < 0) {
+        done += rest.slice(0, start) + ' '.repeat(rest.length - start);
+        rest = '';
+        inComment = true;
+        break;
+      }
+      done += rest.slice(0, start) + ' '.repeat(end + 3 - start);
+      rest = rest.slice(end + 3);
+    }
+    out.push(done + rest);
+  }
+  return out.join('\n');
+}
+
+/** Lines, each marked when it sits inside a fenced code block. */
 function linesOf(text) {
   const out = [];
   let fence = null;
-  for (const raw of text.split(/\r?\n/)) {
-    const m = raw.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fence === null && m) {
-      fence = m[1];
-      out.push({ text: raw, fenced: true });
-    } else if (fence !== null) {
-      if (m && m[1][0] === fence[0] && m[1].length >= fence.length && raw.trim() === m[1]) fence = null;
-      out.push({ text: raw, fenced: true });
+  for (const line of text.split('\n')) {
+    if (fence === null) {
+      fence = fenceOpen(line);
+      out.push({ text: line, fenced: fence !== null });
     } else {
-      out.push({ text: raw, fenced: false });
+      if (fenceCloses(line, fence)) fence = null;
+      out.push({ text: line, fenced: true });
     }
   }
   return out;
 }
 
+const atx = (line) => line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/);
+const namesReviews = (text) => /^\s*reviews?\b/i.test(text ?? '');
+const EXACT_HEADING = /^## Reviews[ \t]*$/;
+const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
+
 /**
- * The `## Reviews` section, from its heading to the next level-two heading or the end, byte for byte
- * as the description holds it. `count` is how many such headings there are (only one is allowed).
+ * Problems with the description as a whole, where GitHub would show something other than what this
+ * script reads: a carriage return that is not part of a line ending; a heading that names reviews in
+ * any form but the one exact `## Reviews` line; an exact heading not set off by a blank line (an HTML
+ * block above it would swallow it); an HTML block that runs past blank lines; a comment marker inside
+ * code or in a form GitHub may read differently.
+ */
+export function checkDescription(body) {
+  const problems = [];
+  if (/\r(?!\n)/.test(body)) problems.push('the description has a carriage return that is not part of a line ending');
+  const raw = linesOf(body.replace(/\r\n/g, '\n'));
+  raw.forEach(({ text, fenced }, i) => {
+    if (fenced) return;
+    if (/<!---?>/.test(text)) problems.push(`description line ${i + 1}: write an HTML comment as "<!-- text -->"`);
+    if (text.includes('`') && /<!--|-->/.test(text)) problems.push(`description line ${i + 1}: an HTML comment marker on a line with code`);
+  });
+  const lines = linesOf(stripComments(body.replace(/\r\n/g, '\n')));
+  for (let i = 0; i < lines.length; i += 1) {
+    const { text, fenced } = lines[i];
+    if (fenced) continue;
+    const where = `description line ${i + 1}`;
+    const h = atx(text);
+    if (h && namesReviews(h[2]) && !EXACT_HEADING.test(text)) problems.push(`${where}: a heading that names reviews must be exactly "## Reviews" (found "${text.trim()}")`);
+    if (EXACT_HEADING.test(text) && i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: "## Reviews" comes after a blank line`);
+    if (/<h[1-6]\b[^>]*>\s*reviews?\b/i.test(text)) problems.push(`${where}: an HTML heading that names reviews; the record's heading is "## Reviews"`);
+    if (/^ {0,3}<(script|pre|style|textarea)(\s|>|$)/i.test(text)) problems.push(`${where}: a <${text.trim().slice(1).split(/[\s>]/)[0]}> block, which GitHub runs on past blank lines`);
+    const next = lines[i + 1];
+    if (!h && next && !next.fenced && /^ {0,3}(=+|-+)[ \t]*$/.test(next.text) && namesReviews(text) && !/^ {4}/.test(text)) {
+      problems.push(`${where}: a heading underlined with "${next.text.trim()}" that names reviews; the record's heading is "## Reviews"`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * The `## Reviews` section, HTML comments blanked, from its heading to the next level-one or level-two
+ * heading or the end. `count` is how many exact `## Reviews` headings the description has.
  */
 export function extractReviews(body) {
-  const text = body ?? '';
-  const parts = text.split(/(?<=\n)/); // keeps each line's own ending, so the slice is exact
-  const lines = linesOf(text);
+  const lines = linesOf(stripComments((body ?? '').replace(/\r\n/g, '\n')));
   let start = -1;
-  let end = parts.length;
+  let end = lines.length;
   let count = 0;
   for (let i = 0; i < lines.length; i += 1) {
     if (lines[i].fenced) continue;
-    if (/^##\s+Reviews\s*$/.test(lines[i].text)) {
+    if (EXACT_HEADING.test(lines[i].text)) {
       count += 1;
       if (start < 0) start = i;
-    } else if (start >= 0 && end === parts.length && /^##\s/.test(lines[i].text)) {
+      else if (end === lines.length) end = i;
+    } else if (start >= 0 && end === lines.length && /^ {0,3}#{1,2}([ \t]|$)/.test(lines[i].text)) {
       end = i;
     }
   }
   if (start < 0) return { text: null, count };
-  return { text: parts.slice(start, end).join(''), count };
+  return { text: `${lines.slice(start, end).map((l) => l.text).join('\n')}\n`, count };
 }
 
-/** Table cells, split on `|` that is not escaped, with outer pipes dropped and cells trimmed. */
+/** Table cells, split on `|` that is not escaped, with the outer pipes dropped and cells trimmed. */
 export function splitRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
@@ -103,12 +205,22 @@ export function splitRow(line) {
 }
 
 const isSeparator = (cells) => cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+const isTableLine = (line) => line.startsWith('|') && line.endsWith('|') && !line.endsWith('\\|');
+/** HTML outside code spans: GitHub renders or hides it, so the section may not hold any. */
+const hasHtml = (line) => /<[A-Za-z!/?]/.test(line.replace(/(`+)(?:(?!\1)[\s\S])*?\1/g, ''));
 /** A cell's value with one pair of surrounding backticks taken off. */
 const bare = (cell) => {
   const m = cell.match(/^`([^`]*)`$/);
   return (m ? m[1] : cell).trim();
 };
 const isDash = (cell) => ['-', '—', '–', ''].includes(bare(cell));
+/**
+ * A line that renders as an ordinary line of a paragraph or list: no indent, no heading, table, fence,
+ * quote or HTML, no pipe that could make it a table row, and nothing that turns the line above it into a
+ * heading or draws a rule.
+ */
+export const isPlainProse = (line) =>
+  /^[^\s#|`~<>=]/.test(line) && !line.includes('|') && !/^([-*_])([ \t]*\1){2,}[ \t]*$/.test(line) && !/^[-+*][ \t]*$/.test(line) && !/^-+[ \t]*$/.test(line);
 
 function parseWhere(cell) {
   if (isDash(cell)) return { ok: true, value: null };
@@ -123,16 +235,15 @@ function parseWhere(cell) {
 function parseTest(cell) {
   const v = bare(cell);
   const at = v.indexOf('::');
-  const file = bare((at < 0 ? v : v.slice(0, at)).trim());
-  const name = at < 0 ? null : bare(v.slice(at + 2).trim());
-  if (!safePath(file)) return { ok: false };
-  if (name !== null && name.length === 0) return { ok: false };
+  if (at < 0) return { ok: false };
+  const file = bare(v.slice(0, at).trim());
+  const name = bare(v.slice(at + 2).trim());
+  if (!safePath(file) || !TEST_FILE.test(file) || name.length === 0 || name.length > 200) return { ok: false };
   return { ok: true, value: { file, name } };
 }
 
 function parseFinding(cells, where, round, expected, problems) {
   const p = (msg) => problems.push(`${where}: ${msg}`);
-  if (cells.length !== FINDING_COLUMNS.length) return p(`a finding row needs ${FINDING_COLUMNS.length} cells, found ${cells.length}`);
   const [num, sevCell, text, whereCell, statusCell, fixCell, testCell] = cells;
   const f = { round, number: Number(bare(num)), line: where };
   if (bare(num) !== String(expected)) p(`findings are numbered from 1 in order; expected ${expected}, found "${bare(num)}"`);
@@ -156,7 +267,7 @@ function parseFinding(cells, where, round, expected, problems) {
     if (!SHA.test(fix)) p(`a fixed finding names its fix commit, 7 to 40 hex digits (found "${bare(fixCell)}")`);
     else f.fix = fix;
     const t = parseTest(testCell);
-    if (isDash(testCell) || !t.ok) p(`a fixed finding names its test as path or "path :: test name" (found "${bare(testCell)}")`);
+    if (!t.ok) p(`a fixed finding names its test as "path :: test name", in a .rs, .mjs, .cjs, .js, .ts or .tsx file (found "${bare(testCell)}")`);
     else f.test = t.value;
   } else {
     if (!isDash(fixCell)) p(`only a fixed finding names a fix commit (found "${bare(fixCell)}")`);
@@ -176,7 +287,7 @@ function parseField(name, value, where, round, problems) {
     case 'Date': {
       const d = new Date(`${v}T00:00:00Z`);
       if (/^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) round.date = v;
-      else p(`Date must be YYYY-MM-DD (found "${v}")`);
+      else p(`Date must be a real date, YYYY-MM-DD (found "${v}")`);
       break;
     }
     case 'Commits': {
@@ -197,8 +308,9 @@ function parseField(name, value, where, round, problems) {
 }
 
 /**
- * Reads the section into rounds, findings and the closing open-issues line. Anything that does not
- * fit the format is a problem: the check fails closed rather than skipping what it cannot read.
+ * Reads the section into rounds, findings and the closing open-issues line. Every line must be one of
+ * the format's forms (documentation/REVIEWS_RECORD.md) or a plain sentence; anything else is a problem,
+ * so the check fails closed rather than skipping what it cannot read.
  */
 export function parseReviews(section) {
   const problems = [];
@@ -207,34 +319,35 @@ export function parseReviews(section) {
   let openIssuesLines = 0;
   let round = null;
   let findingCount = 0;
-  const lines = linesOf(section);
+  const lines = section.split('\n');
+  if (lines.at(-1) === '') lines.pop();
   let i = 1; // line 0 is the heading
   while (i < lines.length) {
-    const { text, fenced } = lines[i];
+    const text = lines[i];
     const where = `Reviews line ${i + 1}`;
-    if (fenced) {
+    if (isBlank(text)) {
       i += 1;
       continue;
     }
-    const heading = text.match(/^###\s+Round\s+(\d+)\b/i);
+    if (hasHtml(text)) problems.push(`${where}: HTML is not allowed in the Reviews section`);
+    const heading = text.match(/^### Round (\d+)[ \t]*$/);
     if (heading) {
       if (openIssuesLines > 0) problems.push(`${where}: the "Open issues:" line comes after the last round`);
-      round = { number: Number(heading[1]), heading: text.trim(), fields: new Set(), findings: [], findingsTable: false, noFindings: false, line: where };
+      round = { number: Number(heading[1]), fields: new Set(), findings: [], findingsTable: false, noFindings: false, line: where };
       if (round.number !== rounds.length + 1) problems.push(`${where}: rounds are numbered from 1 in order; expected Round ${rounds.length + 1}, found Round ${round.number}`);
       rounds.push(round);
       i += 1;
       continue;
     }
-    if (/^#{1,6}\s/.test(text)) {
+    if (atx(text)) {
       problems.push(`${where}: unexpected heading "${text.trim()}"; each round's heading is "### Round N"`);
       round = null;
       i += 1;
       continue;
     }
-    const open = text.trim().match(/^Open issues:\s*(.*?)\.?$/i);
-    if (open) {
+    if (/^Open issues:/.test(text)) {
       openIssuesLines += 1;
-      const list = open[1].trim();
+      const list = text.slice('Open issues:'.length).trim().replace(/\.$/, '');
       if (/^none$/i.test(list)) openIssues = [];
       else if (/^#\d+(\s*,\s*#\d+)*$/.test(list)) openIssues = list.split(',').map((s) => Number(s.trim().slice(1)));
       else problems.push(`${where}: "Open issues:" lists issue numbers like "#12, #13" or says "none" (found "${list}")`);
@@ -242,18 +355,29 @@ export function parseReviews(section) {
       i += 1;
       continue;
     }
-    if (/^No findings\.?$/i.test(text.trim())) {
+    if (/^No findings\.?[ \t]*$/.test(text)) {
       if (round) round.noFindings = true;
       else problems.push(`${where}: "No findings" outside a round`);
       i += 1;
       continue;
     }
-    if (text.trim().startsWith('|')) {
+    if (text.startsWith('|')) {
+      // A table starts after a blank line or a heading and ends only at a blank line: on GitHub a
+      // following line without pipes is still a row of the table.
+      if (!isBlank(lines[i - 1]) && !/^#{1,6}[ \t]/.test(lines[i - 1])) problems.push(`${where}: a table starts after a blank line or a heading`);
       const block = [];
-      while (i < lines.length && !lines[i].fenced && lines[i].text.trim().startsWith('|')) {
-        block.push({ cells: splitRow(lines[i].text), where: `Reviews line ${i + 1}` });
+      let ragged = false;
+      while (i < lines.length && !isBlank(lines[i])) {
+        const row = lines[i].trimEnd();
+        const rowWhere = `Reviews line ${i + 1}`;
+        if (!isTableLine(row)) {
+          problems.push(`${rowWhere}: every line of a table starts and ends with "|", and a blank line ends the table`);
+          ragged = true;
+        } else if (block.length > 0 && hasHtml(row)) problems.push(`${rowWhere}: HTML is not allowed in the Reviews section`);
+        block.push({ cells: splitRow(row), where: rowWhere });
         i += 1;
       }
+      if (ragged) continue;
       if (!round) {
         problems.push(`${where}: a table outside a round`);
         continue;
@@ -263,13 +387,14 @@ export function parseReviews(section) {
         continue;
       }
       const header = block[0].cells.map((c) => c.toLowerCase());
+      if (block[1].cells.length !== header.length) problems.push(`${block[1].where}: the separator row has ${block[1].cells.length} cells and the header ${header.length}`);
       const rows = block.slice(2);
+      for (const row of rows) {
+        if (row.cells.length !== header.length) problems.push(`${row.where}: the header has ${header.length} cells and this row ${row.cells.length}`);
+      }
+      const fit = rows.filter((r) => r.cells.length === header.length);
       if (header.join('|') === 'field|value') {
-        for (const row of rows) {
-          if (row.cells.length !== 2) {
-            problems.push(`${row.where}: a field row has 2 cells, found ${row.cells.length}`);
-            continue;
-          }
+        for (const row of fit) {
           const name = bare(row.cells[0]);
           if (round.fields.has(name)) problems.push(`${row.where}: field "${name}" given twice`);
           round.fields.add(name);
@@ -278,16 +403,15 @@ export function parseReviews(section) {
       } else if (header.join('|') === FINDING_COLUMNS.join('|').toLowerCase()) {
         if (round.findingsTable) problems.push(`${where}: a round has one findings table`);
         round.findingsTable = true;
-        for (const row of rows) {
-          findingCount += 1;
-          round.findings.push(parseFinding(row.cells, row.where, round.number, round.findings.length + 1, problems));
-        }
+        findingCount += rows.length;
+        for (const row of fit) round.findings.push(parseFinding(row.cells, row.where, round.number, round.findings.length + 1, problems));
       } else {
         problems.push(`${where}: unknown table; a round has a "Field | Value" table and a findings table with columns ${FINDING_COLUMNS.join(' | ')}`);
       }
       continue;
     }
-    i += 1; // prose is allowed and not checked
+    if (!isPlainProse(text)) problems.push(`${where}: not a round heading, table, "No findings.", "Open issues:" or plain sentence (found "${text.trim().slice(0, 60)}")`);
+    i += 1; // a plain sentence is allowed and not checked
   }
 
   if (rounds.length === 0) problems.push('the Reviews section has no "### Round N" heading');
@@ -295,8 +419,8 @@ export function parseReviews(section) {
   if (findingCount > LIMITS.findings) problems.push(`more than ${LIMITS.findings} findings`);
   for (const r of rounds) {
     for (const name of FIELDS) if (!r.fields.has(name)) problems.push(`Round ${r.number}: the "Field | Value" table has no ${name} row`);
-    if (r.findings.length === 0 && !r.noFindings) problems.push(`Round ${r.number}: a round lists its findings in a table, or says "No findings."`);
-    if (r.findings.length > 0 && r.noFindings) problems.push(`Round ${r.number}: says "No findings." but lists findings`);
+    if (!r.findingsTable && !r.noFindings) problems.push(`Round ${r.number}: a round lists its findings in a table, or says "No findings."`);
+    if (r.findingsTable && r.noFindings) problems.push(`Round ${r.number}: says "No findings." but lists findings`);
   }
   if (openIssuesLines === 0) problems.push('the section ends with an "Open issues:" line ("Open issues: none" when there are none)');
   if (openIssuesLines > 1) problems.push('more than one "Open issues:" line');
@@ -312,19 +436,34 @@ const countLines = (text) => {
 };
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Whether a test of that name is defined in the file: a Rust `fn`, or a quoted name in a script. */
+/**
+ * Whether the file defines a test of that name: in Rust a `fn` under a `#[test]` (or `#[tokio::test]`)
+ * attribute, in a script a `test(` or `it(` call whose first argument is that name in quotes.
+ */
 export function definesTest(file, source, name) {
-  if (file.endsWith('.rs')) return new RegExp(`\\bfn\\s+${escapeRegExp(name)}\\s*[<(]`).test(source);
-  if (/\.(m?js|cjs|ts|tsx)$/.test(file)) {
-    const q = escapeRegExp(name);
-    return new RegExp(`(['"\`])${q}\\1`).test(source);
+  const n = escapeRegExp(name);
+  if (file.endsWith('.rs')) {
+    const between = String.raw`(?:\s|#\[[^\]\n]*\]|//[^\n]*\n)*`;
+    return new RegExp(String.raw`#\[(?:\w+::)*test(?:\([^)\n]*\))?\]${between}(?:pub(?:\([^)\n]*\))?\s+)?(?:async\s+)?fn\s+${n}\s*[<(]`).test(source);
   }
-  return source.includes(name);
+  if (/\.(m?js|cjs|ts|tsx)$/.test(file)) return new RegExp(`\\b(test|it)\\s*\\(\\s*(['"\`])${n}\\2`).test(source);
+  return false;
+}
+
+/** Whether a title marks a bug-fix pull request (AGENTS.md §3). */
+export const isBugFix = (title) => new RegExp(`^\\((${BUG_FIX_TAGS.join('|')})\\) `).test(title ?? '');
+
+async function checkIssue(gh, n, tag, problems) {
+  const issue = await gh.issue(n);
+  if (!issue) problems.push(`${tag}: issue #${n} does not exist`);
+  else if (issue.pull_request) problems.push(`${tag}: #${n} is a pull request, not an issue`);
+  else return issue;
+  return null;
 }
 
 /**
- * Checks a parsed record against the pull request on GitHub. `gh` is the API (see makeGitHub);
- * `pr` is `{ number, headSha }`. Returns `{ problems, notes }`; any problem fails the check.
+ * Checks a parsed record against the pull request on GitHub. `gh` is the API (makeGitHub);
+ * `pr` is `{ number, headSha, title }`. Returns `{ problems, notes }`; any problem fails the check.
  */
 export async function verifyReviews(parsed, pr, gh, { waitForCi = async () => {} } = {}) {
   const problems = [];
@@ -336,9 +475,10 @@ export async function verifyReviews(parsed, pr, gh, { waitForCi = async () => {}
   }
   const prSet = new Set(commits);
   const head = pr.headSha;
+  const bugFix = isBugFix(pr.title);
   if (!prSet.has(head)) problems.push(`the head ${head.slice(0, 7)} is not among the pull request's commits`);
 
-  /** A PR commit by full SHA or unique prefix; reports and returns null otherwise. */
+  /** A pull request commit by full SHA or unique prefix; reports and returns null otherwise. */
   const prCommit = (sha, what) => {
     const hits = commits.filter((c) => c.startsWith(sha));
     if (hits.length === 1) return hits[0];
@@ -347,19 +487,21 @@ export async function verifyReviews(parsed, pr, gh, { waitForCi = async () => {}
   };
 
   const covered = new Set();
+  let previousTo = null;
   for (const r of parsed.rounds) {
     const label = `Round ${r.number}`;
     let to = null;
+    let from = null;
     if (r.commits) {
       to = prCommit(r.commits.to, `${label} Commits`);
-      let from = commits.find((c) => c.startsWith(r.commits.from)) ?? null;
-      if (from && commits.filter((c) => c.startsWith(r.commits.from)).length > 1) {
-        problems.push(`${label} Commits: ${r.commits.from} matches more than one commit of this pull request`);
-        from = null;
-      } else if (!from) {
-        // The start may be outside the pull request (its base), but it must be a commit the head descends from.
+      const hits = commits.filter((c) => c.startsWith(r.commits.from));
+      if (hits.length > 1) problems.push(`${label} Commits: ${r.commits.from} matches more than one commit of this pull request`);
+      else if (hits.length === 1) from = hits[0];
+      else {
+        // The start may be outside the pull request (its base), but it must be a commit the head
+        // descends from, named by its own SHA (not a branch or tag that looks like one).
         const base = await gh.commit(r.commits.from);
-        if (!base) problems.push(`${label} Commits: ${r.commits.from} is not a commit in this repository`);
+        if (!base || !base.startsWith(r.commits.from)) problems.push(`${label} Commits: ${r.commits.from} is not a commit in this repository`);
         else {
           const toHead = await gh.compare(base, head);
           if (!toHead || !['ahead', 'identical'].includes(toHead.status)) problems.push(`${label} Commits: ${r.commits.from} is not a commit of this pull request or a base it starts from`);
@@ -371,12 +513,16 @@ export async function verifyReviews(parsed, pr, gh, { waitForCi = async () => {}
         if (!range || range.status !== 'ahead') problems.push(`${label} Commits: ${r.commits.from}..${r.commits.to} is not a range (${r.commits.from} does not come before ${r.commits.to})`);
         else for (const c of range.commits) if (prSet.has(c)) covered.add(c);
       }
+      // Rounds follow on from each other: each starts where the one before it ended.
+      if (r.number > 1 && from && previousTo && from !== previousTo) problems.push(`${label} Commits: starts at ${r.commits.from}, but Round ${r.number - 1} ended at ${previousTo.slice(0, 7)}; each round starts where the last one ended`);
     }
+    previousTo = to;
     if (r.ci) {
       const sha = prCommit(r.ci.sha, `${label} CI`);
       const run = await gh.run(r.ci.id);
       if (!run) problems.push(`${label} CI: run ${r.ci.id} does not exist in this repository`);
       else {
+        if (workflowPath(run) !== CI_WORKFLOW || run.event !== 'pull_request') problems.push(`${label} CI: run ${r.ci.id} is ${workflowPath(run) || 'an unknown workflow'} on ${run.event}, not the build and test pipeline (${CI_WORKFLOW}) on pull_request`);
         if (sha && run.head_sha !== sha) problems.push(`${label} CI: run ${r.ci.id} ran on ${String(run.head_sha).slice(0, 7)}, not ${r.ci.sha}`);
         if (run.status !== 'completed' || run.conclusion !== 'success') problems.push(`${label} CI: run ${r.ci.id} did not succeed (${run.status}, ${run.conclusion ?? 'no conclusion'})`);
       }
@@ -388,118 +534,197 @@ export async function verifyReviews(parsed, pr, gh, { waitForCi = async () => {}
         if (!to) problems.push(`${tag}: ${f.where.path}:${f.where.from} cannot be checked without the round's last commit`);
         else {
           const source = await gh.fileAt(f.where.path, to);
-          if (source === null) problems.push(`${tag}: ${f.where.path} does not exist at ${to.slice(0, 7)}`);
+          if (source === null) problems.push(`${tag}: ${f.where.path} is not a file at ${to.slice(0, 7)}`);
           else if (countLines(source) < f.where.to) problems.push(`${tag}: ${f.where.path} has ${countLines(source)} lines at ${to.slice(0, 7)}, so line ${f.where.to} does not exist`);
         }
       }
       if (f.status === 'fixed') {
-        if (f.fix) prCommit(f.fix, `${tag} Fix`);
+        const fix = f.fix ? prCommit(f.fix, `${tag} Fix`) : null;
+        // A fix comes after the commits the round reviewed; one inside or before them cannot be the fix.
+        if (fix && to) {
+          const order = await gh.compare(to, fix);
+          if (!order || order.status !== 'ahead') problems.push(`${tag} Fix: ${f.fix} does not come after the round's last commit ${r.commits.to}`);
+        }
         if (f.test) {
           const source = await gh.fileAt(f.test.file, head);
-          if (source === null) problems.push(`${tag}: test file ${f.test.file} does not exist at the head ${head.slice(0, 7)}`);
-          else if (f.test.name !== null && !definesTest(f.test.file, source, f.test.name)) problems.push(`${tag}: ${f.test.file} defines no test "${f.test.name}" at the head ${head.slice(0, 7)}`);
+          if (source === null) problems.push(`${tag}: test file ${f.test.file} is not a file at the head ${head.slice(0, 7)}`);
+          else if (!definesTest(f.test.file, source, f.test.name)) problems.push(`${tag}: ${f.test.file} defines no test "${f.test.name}" at the head ${head.slice(0, 7)}`);
         }
       } else if (f.status === 'filed') {
-        if (f.issue !== null) await checkIssue(gh, f.issue, tag, problems);
-        if (f.severity !== 'minor') notes.push(`${tag}: a ${f.severity} finding was filed as #${f.issue} instead of fixed here; only the maintainer can decide that`);
+        if (f.issue !== null) {
+          const issue = await checkIssue(gh, f.issue, tag, problems);
+          if (issue && issue.state !== 'closed' && !parsed.openIssues.includes(f.issue)) problems.push(`${tag}: #${f.issue} is open but not listed in "Open issues:"`);
+        }
+        if (f.severity !== 'minor' || bugFix) notes.push(`${tag}: a ${f.severity} finding was filed as #${f.issue} instead of fixed here; only the maintainer can decide that`);
       } else if (f.status === 'open') {
-        if (f.severity === 'minor') notes.push(`${tag}: a minor finding is still open`);
+        if (bugFix) problems.push(`${tag}: a ${f.severity} finding is still open, and a bug-fix pull request fixes every finding (AGENTS.md §3)`);
+        else if (f.severity === 'minor') notes.push(`${tag}: a minor finding is still open`);
         else problems.push(`${tag}: a ${f.severity} finding is still open`);
       }
     }
   }
-  for (const n of parsed.openIssues) await checkIssue(gh, n, 'Open issues', problems);
+  for (const n of parsed.openIssues) {
+    const issue = await checkIssue(gh, n, 'Open issues', problems);
+    if (issue && issue.state !== 'open') problems.push(`Open issues: #${n} is ${issue.state}, not open`);
+  }
 
   const missing = commits.filter((c) => !covered.has(c));
   if (missing.length > 0 && parsed.rounds.length > 0) {
     problems.push(`no round covers ${missing.length} commit(s) of this pull request: ${missing.map((c) => c.slice(0, 7)).join(', ')}`);
   }
 
-  // The head's CI is judged last, and only when the record holds: there is no point waiting otherwise.
+  // The head's CI is judged last, and waited for only when the record holds.
   if (problems.length === 0 && parsed.problems.length === 0) await waitForCi();
-  const runs = latestPerName(await gh.checkRuns(head));
-  if (runs.length === 0) problems.push(`no CI has run on the head ${head.slice(0, 7)}`);
-  for (const run of runs) {
-    if (run.status !== 'completed') problems.push(`CI on the head ${head.slice(0, 7)}: "${run.name}" has not finished (${run.status})`);
-    else if (!OK_CONCLUSIONS.has(run.conclusion)) problems.push(`CI on the head ${head.slice(0, 7)}: "${run.name}" concluded ${run.conclusion}`);
-  }
+  problems.push(...judgeHeadCi(await gh.workflowRuns(head), await gh.checkRuns(head), head).problems);
   return { problems, notes };
 }
 
-async function checkIssue(gh, n, tag, problems) {
-  const issue = await gh.issue(n);
-  if (!issue) problems.push(`${tag}: issue #${n} does not exist`);
-  else if (issue.pull_request) problems.push(`${tag}: #${n} is a pull request, not an issue`);
+/**
+ * The head's CI: the newest run of each Actions workflow, by its file (so another workflow cannot
+ * stand in for the build by reusing a job name), and the newest check run of each other app and name.
+ * Each expected workflow must have run on the pull request, and everything must have finished green.
+ */
+export function judgeHeadCi(workflowRuns, checkRuns, head) {
+  const problems = [];
+  const at = `CI on the head ${head.slice(0, 7)}`;
+  const byPath = new Map();
+  for (const run of workflowRuns) {
+    const path = workflowPath(run);
+    if (path === SELF_WORKFLOW) continue;
+    const seen = byPath.get(path);
+    if (!seen || run.id > seen.id) byPath.set(path, run);
+  }
+  for (const expected of EXPECTED_WORKFLOWS) {
+    const run = byPath.get(expected);
+    if (!run) problems.push(`${at}: ${expected} has not run`);
+    else if (run.event !== 'pull_request') problems.push(`${at}: the newest run of ${expected} is a ${run.event} run, not the pull request's`);
+  }
+  const others = new Map();
+  for (const run of checkRuns) {
+    if (run.app?.slug === 'github-actions') continue; // judged above, by workflow file
+    const key = `${run.app?.slug ?? 'unknown app'}/${run.name}`;
+    const seen = others.get(key);
+    if (!seen || run.id > seen.id) others.set(key, run);
+  }
+  let pending = 0;
+  const judge = (name, run) => {
+    if (run.status !== 'completed') {
+      problems.push(`${at}: ${name} has not finished (${run.status})`);
+      pending += 1;
+    } else if (!OK_CONCLUSIONS.has(run.conclusion)) problems.push(`${at}: ${name} concluded ${run.conclusion}`);
+  };
+  for (const [path, run] of byPath) judge(path, run);
+  for (const [key, run] of others) judge(key, run);
+  return { problems, done: pending === 0 && EXPECTED_WORKFLOWS.every((w) => byPath.has(w)) };
 }
 
-/** The newest check run of each name, leaving out this workflow's own. */
-export function latestPerName(checkRuns) {
-  const byName = new Map();
-  for (const run of checkRuns) {
-    if (run.name === SELF_CHECK) continue;
-    const seen = byName.get(run.name);
-    if (!seen || run.id > seen.id) byName.set(run.name, run);
-  }
-  return [...byName.values()];
+/** Waits until the head's CI has finished (judgeHeadCi's `done`), looking every `everyMs`, for at most `minutes`. */
+export function ciWaiter(gh, headSha, minutes, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), everyMs = 60_000 } = {}) {
+  return async () => {
+    const deadline = now() + minutes * 60_000;
+    for (;;) {
+      gh.forgetCi();
+      if (judgeHeadCi(await gh.workflowRuns(headSha), await gh.checkRuns(headSha), headSha).done) return true;
+      if (now() >= deadline) return false;
+      await sleep(everyMs);
+    }
+  };
 }
 
 // ---------------------------------------------------------------- snapshot and report
 
-/** The section's SHA-256 (over its UTF-8 bytes, as the description holds them) and a fence that holds it. */
-export function snapshot(text) {
-  const sha256 = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+const sha256 = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+
+/** A fence one backtick longer than any run of backticks in the text, so the text cannot close it. */
+export function fenceFor(text) {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
-  const fence = '`'.repeat(longest + 1);
-  return { sha256, fence };
+  return '`'.repeat(longest + 1);
 }
 
-/** Plain-text lines for the log and the job summary. Untrusted text only ever sits inside a fence. */
-export function report({ pr, section, problems, notes }, { includeText = true, verdict: withVerdict = true } = {}) {
-  const verdict = problems.length === 0 ? 'PASS: the Reviews record matches GitHub.' : `FAIL: ${problems.length} problem(s) in the Reviews record.`;
-  const out = [`## Reviews record check: pull request #${pr.number}`, '', `Head: \`${pr.headSha}\``, ''];
-  if (withVerdict) out.push(`**${verdict}**`, '');
-  const block = (title, items) => {
-    if (items.length === 0) return;
-    const body = items.map((p) => `- ${p}`).join('\n');
-    const { fence } = snapshot(body);
-    out.push(`### ${title}`, '', fence, body, fence, '');
-  };
-  block('Problems', problems);
-  block('Notes', notes);
-  if (section !== null) {
-    const { sha256, fence } = snapshot(section);
-    out.push('### Snapshot of the Reviews section as checked', '', `SHA-256: \`${sha256}\``, '');
-    if (includeText) out.push(`${fence}text`, section.endsWith('\n') ? section.slice(0, -1) : section, fence, '');
-  } else {
-    out.push('### Snapshot of the Reviews section as checked', '', 'The description has no `## Reviews` section.', '');
+/** The SHA-256 of a text (over its UTF-8 bytes) and a fence that holds it. */
+export function snapshot(text) {
+  return { sha256: sha256(text), fence: fenceFor(text) };
+}
+
+/**
+ * The snapshot job: from the event that started the run, with no API call, the description's SHA-256,
+ * its Reviews section's SHA-256 and text, and on an edit the hashes of the version it replaced.
+ */
+export function snapshotEvent(event) {
+  const pull = event.pull_request ?? {};
+  const body = pull.body ?? '';
+  const section = extractReviews(body).text;
+  const action = String(event.action ?? '').replace(/[^a-z_]/g, '');
+  const headSha = String(pull.head?.sha ?? '').replace(/[^0-9a-f]/g, '');
+  const out = [`## Reviews record snapshot: pull request #${Number(pull.number)}`, '', `Event: ${action}, head \`${headSha}\``, '', `Description SHA-256: \`${sha256(body)}\``, ''];
+  if (section === null) out.push('The description has no `## Reviews` section.', '');
+  else {
+    const s = snapshot(section);
+    out.push(`Reviews section SHA-256: \`${s.sha256}\``, '', `${s.fence}text`, section.slice(0, -1), s.fence, '');
+  }
+  const before = event.changes?.body?.from;
+  if (typeof before === 'string') {
+    const prev = extractReviews(before).text;
+    out.push(`This edit replaced a description with SHA-256 \`${sha256(before)}\`${prev === null ? ' and no Reviews section' : `, whose Reviews section had SHA-256 \`${sha256(prev)}\``}.`, '');
   }
   return out.join('\n');
 }
 
+/** The verdict, for the log and the job summary. Untrusted text only ever sits inside a fence. */
+export function report({ pr, section, problems, notes }) {
+  const verdict = problems.length === 0 ? 'PASS: the Reviews record matches GitHub.' : `FAIL: ${problems.length} problem(s) in the Reviews record.`;
+  const out = [`## Reviews record check: pull request #${pr.number}`, '', `Head: \`${pr.headSha}\``, '', `**${verdict}**`, ''];
+  const block = (title, items) => {
+    if (items.length === 0) return;
+    const body = items.map((p) => `- ${p}`).join('\n');
+    const fence = fenceFor(body);
+    out.push(`### ${title}`, '', fence, body, fence, '');
+  };
+  block('Problems', problems);
+  block('Notes', notes);
+  out.push(section === null ? 'The description has no `## Reviews` section.' : `Reviews section SHA-256 as checked: \`${sha256(section)}\``, '');
+  return out.join('\n');
+}
+
+/** Prints text that may hold untrusted words, with workflow commands switched off around it. */
+export function printSafely(text, { write = (s) => process.stdout.write(s), actions = Boolean(process.env.GITHUB_ACTIONS), token = crypto.randomBytes(16).toString('hex') } = {}) {
+  if (actions) write(`::stop-commands::${token}\n`);
+  write(`${text}\n`);
+  if (actions) write(`::${token}::\n`);
+}
+
 // ---------------------------------------------------------------- GitHub REST client
 
-/** A small REST client with a cache. Only GET requests; every path part from the description is encoded. */
+/** A small REST client with a cache. Only GET requests; every path part taken from the description is encoded. */
 export function makeGitHub({ token, repo, fetchImpl = fetch, apiUrl = 'https://api.github.com' }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '')) throw new Error('GITHUB_REPOSITORY must be owner/name');
   const cache = new Map();
   let calls = 0;
-  const get = async (path, accept = 'application/vnd.github+json') => {
-    const key = `${accept} ${path}`;
-    if (cache.has(key)) return cache.get(key);
-    calls += 1;
-    if (calls > 600) throw new Error('more than 600 API calls; the record is too large to check');
-    const res = await fetchImpl(`${apiUrl}/repos/${repo}${path}`, {
+  const request = async (path, accept, counted) => {
+    if (counted) {
+      calls += 1;
+      if (calls > LIMITS.apiCalls) throw new Error(`more than ${LIMITS.apiCalls} API calls; the record is too large to check`);
+    }
+    return fetchImpl(`${apiUrl}/repos/${repo}${path}`, {
+      method: 'GET',
       headers: { Accept: accept, Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'aegis-win-verify-reviews' },
     });
+  };
+  const get = async (path, { counted = true } = {}) => {
+    if (cache.has(path)) return cache.get(path);
+    const res = await request(path, 'application/vnd.github+json', counted);
     let value;
     if (res.status === 404 || res.status === 422) value = null;
     else if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${path}`);
-    else value = accept.endsWith('raw') ? await res.text() : await res.json();
-    cache.set(key, value);
+    else value = await res.json();
+    cache.set(path, value);
     return value;
   };
   const enc = encodeURIComponent;
   return {
+    get calls() {
+      return calls;
+    },
     async pull(n) {
       return get(`/pulls/${enc(n)}`);
     },
@@ -527,19 +752,34 @@ export function makeGitHub({ token, repo, fetchImpl = fetch, apiUrl = 'https://a
       }
       return out;
     },
+    /** A file's text at a full SHA; null when there is no such path or it is not a file (a directory, a link, a submodule). */
     async fileAt(path, sha) {
-      if (!safePath(path) || !/^[0-9a-f]{40}$/.test(sha)) return null;
-      const body = await get(`/contents/${path.split('/').map(enc).join('/')}?ref=${enc(sha)}`, 'application/vnd.github.raw');
-      return typeof body === 'string' ? body : null;
+      if (!safePath(path) || !FULL_SHA.test(sha)) return null;
+      const url = `/contents/${path.split('/').map(enc).join('/')}?ref=${enc(sha)}`;
+      const meta = await get(url);
+      if (!meta || Array.isArray(meta) || meta.type !== 'file') return null;
+      if (meta.encoding === 'base64') return Buffer.from(meta.content, 'base64').toString('utf8');
+      const key = `raw:${url}`;
+      if (!cache.has(key)) {
+        // Over 1 MB the JSON carries no content; the raw media type gives the file itself.
+        const res = await request(url, 'application/vnd.github.raw', true);
+        if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
+        cache.set(key, await res.text());
+      }
+      return cache.get(key);
     },
     async run(id) {
       if (!/^\d+$/.test(String(id))) return null;
       return get(`/actions/runs/${enc(id)}`);
     },
+    async workflowRuns(sha) {
+      const r = (await get(`/actions/runs?head_sha=${enc(sha)}&per_page=100`, { counted: false })) ?? { workflow_runs: [] };
+      return r.workflow_runs;
+    },
     async checkRuns(sha) {
       const all = [];
       for (let page = 1; page <= 5; page += 1) {
-        const r = (await get(`/commits/${enc(sha)}/check-runs?per_page=100&page=${page}`)) ?? { check_runs: [] };
+        const r = (await get(`/commits/${enc(sha)}/check-runs?per_page=100&page=${page}`, { counted: false })) ?? { check_runs: [] };
         all.push(...r.check_runs);
         if (r.check_runs.length < 100) break;
       }
@@ -548,60 +788,37 @@ export function makeGitHub({ token, repo, fetchImpl = fetch, apiUrl = 'https://a
     async issue(n) {
       return get(`/issues/${enc(n)}`);
     },
-    /** Drops cached check runs, so a wait sees new results. */
-    forgetCheckRuns() {
-      for (const key of [...cache.keys()]) if (key.includes('/check-runs?')) cache.delete(key);
+    /** Drops cached CI answers, so a wait sees new results. */
+    forgetCi() {
+      for (const key of [...cache.keys()]) if (key.includes('/check-runs?') || key.startsWith('/actions/runs?')) cache.delete(key);
     },
   };
 }
 
-/** Waits for the head's other checks to finish, up to `minutes`. */
-function ciWaiter(gh, headSha, minutes) {
-  return async () => {
-    const deadline = Date.now() + minutes * 60_000;
-    for (;;) {
-      gh.forgetCheckRuns();
-      const runs = latestPerName(await gh.checkRuns(headSha));
-      if (runs.length > 0 && runs.every((r) => r.status === 'completed')) return;
-      if (Date.now() >= deadline) return;
-      await new Promise((r) => setTimeout(r, 30_000));
-      gh.forgetCheckRuns();
-    }
-  };
-}
-
-/** Checks one pull request. `body` overrides the live description (local dry runs). */
-export async function checkPullRequest({ gh, number, body, waitMinutes = 0 }) {
+/** Checks one pull request. `body` and `title` stand in for the live ones (CI passes the event's). */
+export async function checkPullRequest({ gh, number, body, title, waitMinutes = 0, waiterOptions }) {
   const pull = await gh.pull(number);
   if (!pull) throw new Error(`pull request #${number} not found`);
-  const pr = { number: pull.number, headSha: pull.head.sha };
+  const pr = { number: pull.number, headSha: pull.head.sha, title: title ?? pull.title };
   const text = body ?? pull.body ?? '';
   const problems = [];
-  let notes = [];
   if (Buffer.byteLength(text, 'utf8') > LIMITS.bodyBytes) {
     problems.push(`the description is larger than ${LIMITS.bodyBytes} bytes`);
-    return { pr, section: null, problems, notes };
+    return { pr, section: null, problems, notes: [] };
   }
+  problems.push(...checkDescription(text));
   const { text: section, count } = extractReviews(text);
   if (count > 1) problems.push('the description has more than one "## Reviews" section');
   if (section === null) {
     problems.push('the description has no "## Reviews" section, so no review is recorded');
-    return { pr, section, problems, notes };
+    return { pr, section, problems, notes: [] };
   }
   const parsed = parseReviews(section);
+  parsed.problems.unshift(...problems.splice(0));
   problems.push(...parsed.problems);
-  const verified = await verifyReviews(parsed, pr, gh, { waitForCi: ciWaiter(gh, pr.headSha, waitMinutes) });
+  const verified = await verifyReviews(parsed, pr, gh, { waitForCi: ciWaiter(gh, pr.headSha, waitMinutes, waiterOptions) });
   problems.push(...verified.problems);
-  notes = verified.notes;
-  return { pr, section, problems, notes };
-}
-
-/** Prints text whose untrusted parts may look like workflow commands, with those commands switched off. */
-function printSafely(text) {
-  const token = crypto.randomBytes(16).toString('hex');
-  if (process.env.GITHUB_ACTIONS) console.log(`::stop-commands::${token}`);
-  console.log(text);
-  if (process.env.GITHUB_ACTIONS) console.log(`::${token}::`);
+  return { pr, section, problems, notes: verified.notes };
 }
 
 const appendSummary = (text) => {
@@ -614,36 +831,33 @@ async function main() {
     const i = args.indexOf(name);
     return i < 0 ? undefined : args[i + 1];
   };
-  let number = opt('--pr');
-  const bodyFile = opt('--body-file');
-  const snapshotOut = opt('--snapshot-out');
-  if (number === undefined && process.env.GITHUB_EVENT_PATH) {
-    const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-    number = event.pull_request?.number;
-  }
-  if (!/^\d+$/.test(String(number ?? '')) || (bodyFile && snapshotOut)) {
-    console.error('Usage: node scripts/verify-reviews.mjs [--pr <number>] [--body-file <path> | --snapshot-out <path>]');
-    process.exit(2);
-  }
-  const gh = makeGitHub({ token: process.env.GITHUB_TOKEN, repo: process.env.GITHUB_REPOSITORY });
+  const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')) : null;
 
-  if (snapshotOut) {
-    // Step one in CI: keep the description as it is now and record its Reviews section, before any
-    // wait, so the snapshot is in the run even if a later edit cancels the run.
-    const pull = await gh.pull(Number(number));
-    if (!pull) throw new Error(`pull request #${number} not found`);
-    const body = pull.body ?? '';
-    fs.writeFileSync(snapshotOut, body);
-    const { text: section } = extractReviews(body);
-    const text = report({ pr: { number: pull.number, headSha: pull.head.sha }, section, problems: [], notes: [] }, { verdict: false });
+  if (args.includes('--snapshot')) {
+    if (!event?.pull_request) throw new Error('--snapshot reads the pull request event (GITHUB_EVENT_PATH)');
+    const text = snapshotEvent(event);
     appendSummary(text);
     printSafely(text);
     return;
   }
 
-  const waitMinutes = Number(process.env.REVIEWS_CI_WAIT_MINUTES ?? 0);
-  const result = await checkPullRequest({ gh, number: Number(number), body: bodyFile ? fs.readFileSync(bodyFile, 'utf8') : undefined, waitMinutes });
-  const text = report(result, { includeText: !process.env.GITHUB_ACTIONS });
+  const live = opt('--pr');
+  const number = live ?? event?.pull_request?.number;
+  if (!/^\d+$/.test(String(number ?? ''))) {
+    console.error('Usage: node scripts/verify-reviews.mjs [--snapshot] | [--pr <number> [--body-file <path>]]');
+    process.exit(2);
+  }
+  const fromEvent = live === undefined && event?.pull_request;
+  const bodyFile = opt('--body-file');
+  const gh = makeGitHub({ token: process.env.GITHUB_TOKEN, repo: process.env.GITHUB_REPOSITORY });
+  const result = await checkPullRequest({
+    gh,
+    number: Number(number),
+    body: bodyFile ? fs.readFileSync(bodyFile, 'utf8') : fromEvent ? event.pull_request.body ?? '' : undefined,
+    title: fromEvent ? event.pull_request.title : undefined,
+    waitMinutes: Number(process.env.REVIEWS_CI_WAIT_MINUTES ?? 0),
+  });
+  const text = report(result);
   appendSummary(text);
   printSafely(text);
   process.exit(result.problems.length === 0 ? 0 : 1);
