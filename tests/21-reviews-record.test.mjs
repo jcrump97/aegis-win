@@ -257,6 +257,8 @@ const RENDER_CASES = [
   ['HTML after a code span that runs into a header that is a lone pipe', (b) => b.replace('Words.', 'a `x\n|\n| --- |\n| y` <b> `z |'), /leaves a backtick open/],
   ['HTML after a code span that runs into a lazy table header in a list item', (b) => b.replace('Words.', '- a `x\n| y` <b> `z |\n| --- |'), /leaves a backtick open/],
   ['HTML after a code span that runs into a lazy table header in a quote', (b) => b.replace('Words.', '> a `x\n| y` <b> `z |\n| --- |'), /leaves a backtick open/],
+  ['HTML after a code span that runs past a quote marker indented by a tab', (b) => b.replace('Words.', '> a `x\n>\t  >\n> y` <b>z</b> `w'), /leaves a backtick open/],
+  ['HTML after a code span that runs past a quote marker indented as code', (b) => b.replace('Words.', '> a `x\n>     >\n> y` <b>z</b> `w'), /leaves a backtick open/],
   ['an underlined heading in a quote', (b) => `${b}\n> Reviews\n> ---\n`, /makes that text a heading/],
   ['an underlined heading in a nested list item', (b) => `${b}\n- a\n  - b\n\n    Reviews\n    -------\n`, /makes that text a heading/],
   ['"No findings." glued to prose', (b) => b.replace('No findings.', 'Clean.\nNo findings.'), /"No findings\." stands alone/],
@@ -294,6 +296,7 @@ test('Reviews record: anything GitHub could render differently from how the chec
   assert.ok(checkDescription('x `\n- `<b>` y\n').length > 0, 'a code span left open runs on into a list item below it, which fails closed');
   assert.deepEqual(checkDescription('x `\n\n- `<b>` y\n'), [], 'a blank line ends it');
   assert.deepEqual(checkDescription('> x `\n>\n> `<b>` y\n'), [], 'so does a blank line inside a quote');
+  assert.deepEqual(checkDescription('> > x `\n> >\n> > `<b>` y\n'), [], 'also in a nested quote');
   assert.deepEqual(checkDescription('x `\n***\n`<b>` y\n'), [], 'and a thematic break');
   assert.deepEqual(checkDescription('x `\n\n| a |\n|---|\n| `<b>` |\n'), [], 'a table after a blank line reads its own code spans');
   assert.deepEqual(checkDescription('## ⚠\ufe0f Breaking changes\n\n## Cafe\u0301 notes\n'), [], 'the line reader does not take an emoji with a variation selector, or a combining accent, as naming reviews (GitHub\'s rendering then refuses the accent as a letter outside plain ASCII)');

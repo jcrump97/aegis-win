@@ -64,7 +64,9 @@ const fenceCloses = (line, fence) => {
 const isBlank = (s) => s === undefined || /^[ \t]*$/.test(s);
 const COMMENT_START = /^<!--/;
 const COMMENT_MARKS = /<!--|-->|--!>/;
-const EMPTY_QUOTE = /^(?: {0,3}>[ \t]?)+[ \t]*$/;
+// A quote line with nothing after its markers. Only spaces may sit between markers: GitHub expands a
+// tab to its tab stop, so ">" then a tab and more spaces can leave the next ">" indented as code.
+const EMPTY_QUOTE = /^ {0,3}>(?: {0,4}>)*[ \t]*$/;
 const THEMATIC = /^ {0,3}([*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const LIST_ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
 /** A list item that can interrupt a paragraph: a bullet with text, or an item numbered 1 with text. */
