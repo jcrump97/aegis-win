@@ -240,6 +240,12 @@ const RENDER_CASES = [
   ['HTML after a code span that runs across lines', (b) => b.replace('Words.', 'Uses the `foo\n` helper <details> and `bar`.'), /HTML outside code once a code span that runs across lines/],
   ['a heading inside a list item', (b) => `${b}\n- ## Reviews\n`, /must be exactly "## Reviews"/],
   ['a heading inside a quote', (b) => `${b}\n> ## Reviews\n`, /must be exactly "## Reviews"/],
+  ['a heading inside a quote with no space', (b) => `${b}\n>## Reviews\n`, /must be exactly "## Reviews"/],
+  ['a heading with a combining joiner', (b) => `${b}\n## Rev\u034fiews\n`, /must be exactly "## Reviews"/],
+  ['a heading with a variation selector', (b) => `${b}\n## Reviews\ufe0f\n`, /must be exactly "## Reviews"/],
+  ['HTML after a code span that runs from a list item into the next', (b) => b.replace('Words.', 'x `\n- a `\nb ` <details open><summary>s</summary> `'), /HTML outside code once a code span that runs across lines/],
+  ['"No findings." glued to prose', (b) => b.replace('No findings.', 'Clean.\nNo findings.'), /"No findings\." stands alone/],
+  ['"Open issues:" glued to a list', (b) => b.replace('Open issues: #12', '- a\nOpen issues: #12'), /"Open issues: #12" stands alone/],
   ['a round heading inside a list item in the section', (b) => b.replace('No findings.', 'No findings.\n\n- ### Round 3'), /not a round heading, table/],
   ['a doubled backslash before a pipe in a row', (b) => b.replace('| Later |', '| Later \\\\| x |'), /splits differently on GitHub/],
   ['HTML between backticks in two cells', (b) => b.replace('| Later |', '| `Later | <b>x</b> | y` |'), /HTML is not allowed/],
@@ -249,6 +255,7 @@ const RENDER_CASES = [
   ['a table glued to prose', (b) => b.replace('Prose here is allowed.\n\n<!-- A comment on lines of its own\nis hidden. -->\n\n', 'Prose.\n'), /a table starts after a blank line or a heading/],
   ['HTML in the section', (b) => b.replace('Prose here is allowed', '<details>Prose here is allowed'), /HTML is not allowed/],
   ['HTML in a row', (b) => b.replace('| Later |', '| Later <b>x</b> |'), /HTML is not allowed/],
+  ['a code span that runs from a list item into a paragraph', (b) => b.replace('Prose here is allowed.', '- a `\nb <b>x</b> `'), /HTML is not allowed|HTML outside code/],
   ['an indented line, which is code', (b) => b.replace('Prose here is allowed', '    Prose here is allowed'), /not a round heading, table/],
   ['a fence inside the section', (b) => b.replace('No findings.', '```\nNo findings.\n```'), /not a round heading, table/],
   ['a backtick line that is not a fence', (b) => b.replace('Prose here is allowed', '```a`b'), /not a round heading, table/],
@@ -269,6 +276,7 @@ test('Reviews record: anything GitHub could render differently from how the chec
   assert.deepEqual(checkDescription('Use `<b>` and `<!--`, <https://example.com/a> and <me@example.com>.\n'), [], 'code and autolinks are not HTML');
   assert.deepEqual(checkDescription('Not \\<b> HTML.\n'), [], 'an escaped < is not HTML');
   assert.deepEqual(checkDescription('## Preview\n\n- a list item\n'), [], 'a heading that only contains the letters is not refused');
+  assert.deepEqual(checkDescription('x `\n- `<b>` y\n'), [], 'a list item starts a new paragraph, so a backtick before it opens no span');
   assert.equal(extractReviews('```a`b\n## Reviews\n').count, 1, 'a backtick line with a backtick in its info string opens no fence');
 });
 
@@ -363,6 +371,8 @@ const SHOWN_CASES = [
   ['a second record shown with emphasis in its heading', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Rev<em>i</em>ews</h2>'), /more than one "Reviews" heading/],
   ['a heading written with an entity', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Re&#118;iews</h2>'), /more than one "Reviews" heading/],
   ['a heading with an invisible character', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Re&#x200B;views</h2>'), /more than one "Reviews" heading/],
+  ['a heading with a combining joiner', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Rev&#x34F;iews</h2>'), /more than one "Reviews" heading/],
+  ['a heading with a variation selector', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Reviews&#xFE0F;</h2>'), /more than one "Reviews" heading/],
   ['a full-width heading', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Ｒｅｖｉｅｗｓ</h2>'), /more than one "Reviews" heading/],
   ['a heading in another script', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h2 dir="auto">Rеviews</h2>'), /letters outside plain ASCII/],
   ['another heading that names reviews', (h) => h.replace('<h2 dir="auto">What this changes</h2>', '<h3 dir="auto">Code reviews</h3>'), /could pass for the record's/],
@@ -569,6 +579,18 @@ test('Reviews record: test names are matched as test definitions, not anywhere i
   assert.ok(!definesTest('a.test.mjs', "/*\ntest('it works', () => {})\n*/", 'it works'));
   assert.ok(definesTest('a.test.mjs', "const u = 'http://x';\ntest('it works', () => {})", 'it works'), 'a // inside a string is not a comment');
   assert.ok(!definesTest('notes.md', 'some name', 'some name'), 'only test files hold tests');
+  assert.ok(!definesTest('a.rs', 'let s = r#"\n#[test]\nfn the_test() {}\n"#;', 'the_test'), 'nor one inside a raw string');
+  assert.ok(!definesTest('a.rs', 'let s = br"\n#[test]\nfn the_test() {}\n";', 'the_test'), 'nor one inside a raw byte string');
+  assert.ok(!definesTest('a.rs', 'let s = "\n#[test]\nfn the_test() {}\n";', 'the_test'), 'nor one inside a string across lines');
+  assert.ok(definesTest('a.rs', 'let s = r"x\\";\n#[test]\nfn the_test() {}', 'the_test'), 'a raw string ends at its quote, backslash or not');
+  assert.ok(definesTest('a.rs', "fn f<'a>(x: &'a str) {}\n#[test]\nfn the_test() {}", 'the_test'), 'a lifetime is not a character');
+  let started = Date.now();
+  definesTest('a.rs', `${'#[test]\n'.repeat(20000)}${'fn the_test(); '.repeat(20000)}`, 'the_test');
+  assert.ok(Date.now() - started < 2000, 'a long file is read in linear time');
+  started = Date.now();
+  const many = `${'`a` '.repeat(30000)}${'`'.repeat(3)} ${'x'.repeat(100000)}`;
+  checkDescription(many);
+  assert.ok(Date.now() - started < 2000, 'a long description with many code spans is read in linear time');
 });
 
 test('Reviews record: the snapshot comes from the event, hashes exactly, and cannot be closed by the text', () => {

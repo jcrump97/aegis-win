@@ -66,46 +66,59 @@ const COMMENT_START = /^<!--/;
 const COMMENT_MARKS = /<!--|-->|--!>/;
 
 /** A line's text outside code spans, read as GitHub reads it: a backslash escapes the next character. */
-export function outsideCode(line) {
-  let out = '';
+/**
+ * The code spans in a text, as `[open, close, n]` (the opening run at `open`, the closing run of `n`
+ * backticks at `close`), read left to right as GitHub reads them: a backslash outside code escapes the
+ * next character, and a run of backticks opens a span only if a later run of exactly as many closes
+ * it. Linear: the next run of each length is found from an index of all runs.
+ */
+function codeSpans(text) {
+  const byLength = new Map();
+  for (const m of text.matchAll(/`+/g)) {
+    const list = byLength.get(m[0].length) ?? [];
+    list.push(m.index);
+    byLength.set(m[0].length, list);
+  }
+  const next = new Map();
+  const spans = [];
   let i = 0;
-  while (i < line.length) {
-    if (line[i] === '\\' && i + 1 < line.length) {
-      out += '  ';
+  while (i < text.length) {
+    if (text[i] === '\\') {
       i += 2;
       continue;
     }
-    if (line[i] === '`') {
-      let n = 0;
-      while (line[i + n] === '`') n += 1;
-      // The span closes at the next run of exactly as many backticks.
-      let j = i + n;
-      let close = -1;
-      while (j < line.length) {
-        if (line[j] !== '`') {
-          j += 1;
-          continue;
-        }
-        let m = 0;
-        while (line[j + m] === '`') m += 1;
-        if (m === n) {
-          close = j;
-          break;
-        }
-        j += m;
-      }
-      if (close < 0) {
-        out += line.slice(i, i + n);
-        i += n;
-      } else {
-        out += ' '.repeat(close + n - i);
-        i = close + n;
-      }
+    if (text[i] !== '`') {
+      i += 1;
       continue;
     }
-    out += line[i];
-    i += 1;
+    let n = 0;
+    while (text[i + n] === '`') n += 1;
+    const list = byLength.get(n) ?? [];
+    let k = next.get(n) ?? 0;
+    while (k < list.length && list[k] < i + n) k += 1;
+    next.set(n, k);
+    if (k < list.length) {
+      spans.push([i, list[k], n]);
+      i = list[k] + n;
+    } else i += n;
   }
+  return spans;
+}
+
+/** A text with its code spans, and every escaped character outside them, turned into spaces. */
+export function outsideCode(line) {
+  let out = '';
+  let at = 0;
+  const plain = (to) => {
+    const part = line.slice(at, to);
+    out += part.replace(/\\[\s\S]/g, '  ');
+  };
+  for (const [open, close, n] of codeSpans(line)) {
+    plain(open);
+    out += ' '.repeat(close + n - open);
+    at = close + n;
+  }
+  plain(line.length);
   return out;
 }
 
@@ -190,8 +203,10 @@ export function scanDescription(body) {
   };
   lines.forEach((l, k) => {
     const breaks = l.fenced || l.comment || isBlank(l.text) || l.text.startsWith('|') || atx(l.text);
-    if (breaks) flush(k);
-    else if (start < 0) start = k;
+    // A list item or a quote line starts a new paragraph, so a code span does not run into it.
+    const starts = !breaks && /^[ \t]{0,3}(?:(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)|>)/.test(l.text);
+    if (breaks || starts) flush(k);
+    if (starts || (!breaks && start < 0)) start = k;
   });
   flush(lines.length);
   return { lines, problems };
@@ -203,7 +218,8 @@ export const stripComments = (body) => scanDescription(body).lines.map((l) => l.
 const atx = (line) => line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/);
 const EXACT_HEADING = /^## Reviews[ \t]*$/;
 /** Text that could pass for "Reviews" to a reader: the word anywhere, invisible characters, or a word mixing Latin with another script. */
-const mayReadAsReviews = (text) => /\breview/i.test(text) || /\p{Cf}/u.test(text) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(text);
+const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}\p{M}]/u;
+const mayReadAsReviews = (text) => /\breview/i.test(text) || INVISIBLE.test(text) || /(?=[^\s]*\p{Script=Latin})(?=[^\s]*[^\s\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])[^\s]+/u.test(text);
 
 /**
  * Problems with the description as a whole: everything scanDescription finds, any heading that could
@@ -217,7 +233,7 @@ export function checkDescription(body) {
     const { text, fenced, comment } = lines[i];
     if (fenced || comment) continue;
     const where = `description line ${i + 1}`;
-    const h = atx(text.replace(/^(?:[ \t]*(?:[-+*]|\d{1,9}[.)]|>)[ \t]+)+/, ''));
+    const h = atx(text.replace(/^(?:[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/, ''));
     if (h && !EXACT_HEADING.test(text) && mayReadAsReviews(h[2] ?? '')) problems.push(`${where}: only the record's own heading may name reviews, and it must be exactly "## Reviews" (found "${text.trim()}")`);
     if (EXACT_HEADING.test(text) && i > 0 && !isBlank(lines[i - 1].text)) problems.push(`${where}: "## Reviews" comes after a blank line`);
     if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && i > 0 && !isBlank(lines[i - 1].text) && !lines[i - 1].fenced) {
@@ -362,12 +378,21 @@ const walk = (node, visit, depth = 0) => {
 };
 
 /** Heading text reduced to what a reader takes in: compatibility forms folded, invisible characters gone. */
-const readable = (text) => text.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ').trim();
+const readable = (text) => text.normalize('NFKC').replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\p{M}]/gu, '').replace(/\s+/g, ' ').trim();
 const INLINE = new Set(['a', 'b', 'br', 'code', 'del', 'em', 'g-emoji', 'i', 'kbd', 's', 'span', 'strong', 'sub', 'sup', 'tt']);
 const TABLE_PARTS = new Set(['table', 'thead', 'tbody', 'tr', 'th', 'td']);
 
 /** Markdown text as a reader sees it, for comparing: code spans lose their backticks; other markup stays and so would not match. */
-const plainText = (md) => md.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (m, ticks, inner) => inner.replace(/^ (.*) $/, '$1')).trim();
+const plainText = (md) => {
+  let out = '';
+  let at = 0;
+  for (const [open, close, n] of codeSpans(md)) {
+    const inner = md.slice(open + n, close);
+    out += md.slice(at, open) + (/^ .* $/s.test(inner) && inner.trim() !== '' ? inner.slice(1, -1) : inner);
+    at = close + n;
+  }
+  return (out + md.slice(at)).trim();
+};
 
 /** The blocks of the section as the check read it: headings, tables (rows of cells) and paragraphs. */
 function readBlocks(section) {
@@ -387,7 +412,9 @@ function readBlocks(section) {
       continue;
     }
     const group = [];
-    while (i < lines.length && !isBlank(lines[i]) && !atx(lines[i])) group.push(lines[i++]);
+    const listStart = (t) => /^([-+*]|\d{1,9}[.)])([ \t]|$)/.test(t);
+    // A paragraph ends where a list starts; a list or table runs to the blank line.
+    while (i < lines.length && !isBlank(lines[i]) && !atx(lines[i]) && !(group.length > 0 && !group[0].startsWith('|') && !listStart(group[0]) && listStart(lines[i]))) group.push(lines[i++]);
     if (group[0].startsWith('|')) {
       blocks.push({ kind: 'table', rows: group.filter((_, k) => k !== 1).map((r) => splitRow(r).map(plainText)), line });
     } else if (/^([-+*]|\d{1,9}[.)])([ \t]|$)/.test(group[0])) {
@@ -594,6 +621,8 @@ export function parseReviews(section) {
       i += 1;
       continue;
     }
+    const alone = (isBlank(lines[i - 1]) || /^#{1,6}[ \t]/.test(lines[i - 1])) && isBlank(lines[i + 1]);
+    if (/^(Open issues:|No findings\.?[ \t]*$)/.test(text) && !alone) problems.push(`${where}: "${text.trim()}" stands alone, with a blank line above and below it, so GitHub shows it as its own line`);
     if (/^Open issues:/.test(text)) {
       openIssuesLines += 1;
       const list = text.slice('Open issues:'.length).trim().replace(/\.$/, '');
